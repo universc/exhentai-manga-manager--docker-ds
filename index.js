@@ -5696,15 +5696,72 @@ const coverExtOf = (contentType, url) => {
   const m = /\.([a-z0-9]{2,5})(?:\?|$)/i.exec(String(url || ''))
   return m ? m[1].toLowerCase() : 'jpg'
 }
+// 一页/一张图「是不是真图片」:体积够 + 魔数对。
+// ★ 封面链路必须用它:EH 限速时回的是 **200 + 一句纯文本**,H@H 半死时回的是**半张图**。
+//   以前只要 2xx 有字节就把两张都当封面写进 download-covers —— 界面上那张「空白封面」
+//   其实就是这段纯文本 / 半张图。现在过不了魔数就一律不落盘,让下面回退到「第一页」。
+const MIN_COVER_BYTES = 1024
+const coverBufferOk = (buf, contentType) => {
+  if (!buf || buf.length < MIN_COVER_BYTES) return false
+  const ct = String(contentType || '').toLowerCase()
+  if (ct.includes('text/') || ct.includes('html') || ct.includes('json')) return false
+  try { return isImageMagic(buf) } catch (e) { return false }
+}
+
 // 「已完成但没封面」的兜底:直接拿下载目录里的第一页当封面(纯本地,不联网)。
 // 用户要求:封面不该依赖代理 —— 漫画都下到本地了,第一页本来就是现成的图。
+// ★ 必须跳过「还没下好的页 / 半截文件」:001.jpg 只写了两三 KB 时,以前照样被拿去当封面,
+//   界面上就是一块空白(README: 用户报的「下载完成的封面缺失是空白」)。
 const firstImageInDir = (dir) => {
   const IMG_RE = /\.(jpe?g|png|webp|gif|bmp|avif|jxl|tiff?)$/i
   try {
     if (!dir) return ''
     const files = fs.readdirSync(dir).filter(f => IMG_RE.test(f)).sort((a, b) => a.localeCompare(b, undefined, { numeric: true }))
-    return files.length ? path.join(dir, files[0]) : ''
+    for (const f of files) {
+      const full = path.join(dir, f)
+      try {
+        const st = fs.statSync(full)
+        // 体积太小 → 半截/空壳;魔数不对 → 错误页被存成了 .jpg。两种都跳过。
+        if (st.size < MIN_COVER_BYTES) continue
+        const fd = fs.openSync(full, 'r')
+        let head = null
+        try {
+          head = Buffer.alloc(12)
+          fs.readSync(fd, head, 0, 12, 0)
+        } finally { fs.closeSync(fd) }
+        if (!isImageMagic(head)) continue
+        return full
+      } catch (e) { /* 单张读不了就试下一张 */ }
+    }
+    return ''
   } catch (e) { return '' }
+}
+
+// 数「下载目录里真正算数的页」:序号文件名 + 体积过下限 + 图片魔数对。
+// 与 firstImageInDir / ehDownload.pageFileOk 同一套判据 —— 半截文件、错误页都不算。
+const countDownloadPages = (dir) => {
+  const MIN = 512
+  let n = 0
+  try {
+    if (!dir) return 0
+    for (const f of fs.readdirSync(dir)) {
+      if (!/^\d+\.[a-z0-9]+$/i.test(f)) continue
+      const full = path.join(dir, f)
+      try {
+        const st = fs.statSync(full)
+        if (st.size < MIN) continue
+        const fd = fs.openSync(full, 'r')
+        let head = null
+        try {
+          head = Buffer.alloc(12)
+          fs.readSync(fd, head, 0, 12, 0)
+        } finally { fs.closeSync(fd) }
+        if (!isImageMagic(head)) continue
+        n += 1
+      } catch (e) { /* 单张读不了就不算 */ }
+    }
+  } catch (e) { return n }
+  return n
 }
 
 const cacheDownloadCover = async (rec) => {
@@ -5712,6 +5769,11 @@ const cacheDownloadCover = async (rec) => {
     if (!rec || !rec.id) return ''
     const url = rawCoverUrl(rec.cover)
     if (!url) return ''
+    // ★ 已经有了**可用的**本地封面就别再抓:以前只要调用就会被覆盖写一次,
+    //   一次网络抖动(200 + 纯文本)就能把本来好好的封面换成一张空白图。
+    if (rec.coverPath && fs.existsSync(rec.coverPath)) {
+      try { if (coverBufferOk(fs.readFileSync(rec.coverPath), '')) return rec.coverPath } catch (e) { /* 读不了就重抓 */ }
+    }
     fs.mkdirSync(DOWNLOAD_COVER_DIR, { recursive: true })
     const r = await ehLogin.request(url, {
       proxy: setting.proxy, cookie: ehCookieHeader(), raw: true,
@@ -5721,6 +5783,8 @@ const cacheDownloadCover = async (rec) => {
     // (request() 现在会跟随重定向,这里再放宽状态码判定做双保险)
     const st = Number(r && r.status) || 0
     if (!r || st < 200 || st >= 300 || !r.buffer || !r.buffer.length) return ''
+    // ★ 200 + 纯文本(限速页)/ 半张图:绝不写进 download-covers,否则封面永远是一块空白
+    if (!coverBufferOk(r.buffer, r.headers && r.headers['content-type'])) return ''
     // ★关键:await 期间用户可能已经把这条记录删了。以前这里无条件写回 rec.coverPath + 广播
     //   「eh-download-progress」——前端 upsertDownloadRecord 一看 id 不在就 unshift 回去,
     //   表现就是「任务记录删掉了,过几秒又自己冒出来」。
@@ -5765,7 +5829,16 @@ const coverBackfillTried = new Set()
 const backfillDownloadCovers = () => {
   let changed = false
   for (const t of downloadTasks.values()) {
-    if (t.coverPath && fs.existsSync(t.coverPath)) continue
+    // ★ 不能只看「文件在不在」:占位文件 / 纯文本 / 半张图都在,但界面上就是一块空白。
+    //   验一次魔数,坏的就当没有,走下面的本地第一页兜底(并把那个坏文件删掉)。
+    if (t.coverPath && fs.existsSync(t.coverPath)) {
+      let ok = false
+      try { ok = coverBufferOk(fs.readFileSync(t.coverPath), '') } catch (e) { ok = false }
+      if (ok) continue
+      try { if (path.resolve(t.coverPath).startsWith(path.resolve(DOWNLOAD_COVER_DIR) + path.sep)) fs.rmSync(t.coverPath, { force: true }) } catch (e) { /* 忽略 */ }
+      t.coverPath = ''
+      changed = true
+    }
     // ① 先看下载目录里的第一页(本地现成的,秒出,不依赖网络)
     if (t.dir) {
       const local = firstImageInDir(t.dir)
@@ -6622,21 +6695,46 @@ const runDownloadJob = (rec) => {
       // ★判「已完成」必须同时满足:没被停 + 没有失败页 + **磁盘上没有缺页**。
       //   以前只看 failed === 0,而续传时已有文件的页既不记 done 也不记 failed,
       //   于是 187/190 这种明显没下完的也被判成 done(用户报的「未下载完却完成了」)。
+      // ★★再补一道「落地对账」(这次用户报的就是它):下载器给的 missing 只覆盖
+      //   「它自己认为的 total」。total 的来源有三路(links / pageCount / EH 的 of N images),
+      //   任何一路偏小 —— 比如 links 少收、pageCount 传 0、续传时记录里 total 被写小 ——
+      //   missing 就是 0,任务照样被判 done。这里直接按 **磁盘上真实存在的页** 再数一遍:
+      //     · 有总数(wantDisk > 0):缺一页就不算完成;
+      //     · 没有总数(老记录):至少不能一页都没有。
       const missing = rec.missing | 0
-      rec.status = state.stopped ? 'paused' : ((rec.failed | 0) === 0 && missing === 0 ? 'done' : 'failed')
+      const onDisk = rec.dir ? countDownloadPages(rec.dir) : 0
+      const wantDisk = Math.max(Number(rec.total) || 0, Number(rec.pageCount) || 0)
+      const diskShort = wantDisk > 0 ? Math.max(0, wantDisk - onDisk) : (onDisk <= 0 ? 1 : 0)
+      if (diskShort > 0 && missing === 0 && !rec.missingRanges) rec.missing = diskShort
+      rec.status = state.stopped
+        ? 'paused'
+        : ((rec.failed | 0) === 0 && missing === 0 && diskShort <= 0 ? 'done' : 'failed')
       if (rec.status === 'failed' && !rec.error) {
         rec.error = missing > 0
           ? ('还缺 ' + missing + ' 页' + (rec.missingRanges ? '(' + rec.missingRanges + ')' : '') + ',点「继续」补齐')
-          : (rec.lastError || '部分页面下载失败')
+          : (diskShort > 0 && wantDisk > 0
+              ? ('目录里只有 ' + onDisk + '/' + wantDisk + ' 页,点「继续」补齐')
+              : (rec.lastError || '部分页面下载失败'))
       }
       // ⚠ 这里 status 只可能是 done / failed / paused,不可能是 waiting(gpBlocked 已在上面的分支分流),
       //   以前写成 `status === 'failed' || status === 'waiting'`,后半句是永远不成立的死代码。
       rec.nextRetryAt = rec.status === 'failed' ? Date.now() + retryDelayMs : 0
-      // 封面兜底:EH 封面抓不到(或早就没了)时,用下载目录里的第一页(本地文件,永远在)
-      if (!rec.coverPath && rec.dir) {
-        const local = firstImageInDir(rec.dir)
-        if (local) rec.coverPath = local
-      }
+    }
+    // ★★封面收口(用户报的「下载完成的封面缺失是空白」的真因在这里)。
+    //   以前只有「!rec.coverPath」才走本地兜底 —— 而 coverPath 往往**已经被 cacheDownloadCover
+    //   写成了一张坏图**(EH 限速时回的 200 + 纯文本 / 半张图),于是永远兜不到本地第一页,
+    //   界面上就是一块空白。现在改成:先验封面文件本身(体积 + 魔数),
+    //   验不过就丢掉,再回退到下载目录里第一张**真正完好的图**。
+    if (rec.coverPath) {
+      let ok = false
+      try {
+        if (fs.existsSync(rec.coverPath)) ok = coverBufferOk(fs.readFileSync(rec.coverPath), '')
+      } catch (e) { ok = false }
+      if (!ok) rec.coverPath = ''
+    }
+    if (!rec.coverPath && rec.dir) {
+      const local = firstImageInDir(rec.dir)
+      if (local) rec.coverPath = local
     }
   }).catch((e) => {
     // ★收页阶段就撞上封禁:下载器抛的是带 siteError 的错误 —— 走「等待中 + 自动重试」,
@@ -7611,6 +7709,88 @@ const wnacgBestImageDir = (dir) => {
   return best.n > 0 ? best.dir : root
 }
 
+// 一个 zip 是不是**结构完整**(下完没下完,看它的中央目录)。
+// 断流留下的半截包同样有几十 MB,光比 content-length 在 chunked 响应上又比不出来;
+// 而 zip 的 End of Central Directory 记在包尾,截断的包一定读不到 / 数目对不上。
+// 返回 true / false;读不了文件时按 true(宁可放过,别把正常包判死)。
+const zipLooksComplete = async (filePath) => {
+  let fd = null
+  try {
+    const st = await fs.promises.stat(filePath)
+    if (!st.size || st.size < 22) return false
+    // EOCD 最小 22 字节,后面最多跟 65535 字节注释
+    const tailLen = Math.min(st.size, 22 + 65535)
+    const buf = Buffer.alloc(tailLen)
+    fd = await fs.promises.open(filePath, 'r')
+    await fd.read(buf, 0, tailLen, st.size - tailLen)
+    // 从尾部往前找 EOCD 签名 PK\x05\x06
+    for (let i = buf.length - 22; i >= 0; i--) {
+      if (buf[i] !== 0x50 || buf[i + 1] !== 0x4b || buf[i + 2] !== 0x05 || buf[i + 3] !== 0x06) continue
+      const entries = buf.readUInt16LE(i + 10)
+      const cdSize = buf.readUInt32LE(i + 12)
+      const cdOffset = buf.readUInt32LE(i + 16)
+      // 有条目就必须有目录;目录声称的区间必须落在文件里
+      if (entries > 0 && cdSize > 0 && cdOffset + cdSize <= st.size) return true
+      if (entries === 0) return cdSize === 0
+      return false
+    }
+    return false
+  } catch (e) {
+    return true
+  } finally {
+    try { if (fd) await fd.close() } catch (e) { /* 忽略 */ }
+  }
+}
+
+// 从 zip 里取第一张图当封面(Server1/2 下回来的是单个压缩包,没有「目录里的第一页」)。
+// 只读第一个图片条目的**头部一部分**就够:封面只要一小块(jpg 头 + 扫描数据)。
+const firstImageInArchive = (archivePath) => {
+  try {
+    const AdmZip = require('adm-zip')
+    const zip = new AdmZip(archivePath)
+    const IMG_RE = /\.(jpe?g|png|webp|gif|bmp|avif|jxl|tiff?)$/i
+    const entries = zip.getEntries()
+      .filter(e => !e.isDirectory && IMG_RE.test(e.entryName || ''))
+      // 按文件名「数值序」排:001.jpg < 002.jpg,别让 10.jpg 排到 2.jpg 前面
+      .sort((a, b) => String(a.entryName).localeCompare(String(b.entryName), undefined, { numeric: true }))
+    for (const e of entries) {
+      let data = null
+      try { data = e.getData() } catch (err) { data = null }
+      if (data && coverBufferOk(data, '')) return data
+    }
+    return null
+  } catch (e) { return null }
+}
+
+// 一页图「真的下好了吗」:体积过下限 + 图片魔数对。
+// ★ 以前只判 size > 0,于是中途断流留下的半截图 / 站点错误页(存成 .webp 的 HTML)
+//   全被当成「已下好」—— 续传跳过它、完成判定也算它,最后就是「显示已完成,打开缺页/空白」。
+const wnacgPageOk = (full) => {
+  try {
+    const st = fs.statSync(full)
+    if (!st.size || st.size < 512) return false
+    const fd = fs.openSync(full, 'r')
+    let head = null
+    try {
+      head = Buffer.alloc(12)
+      fs.readSync(fd, head, 0, 12, 0)
+    } finally { fs.closeSync(fd) }
+    return isImageMagic(head)
+  } catch (e) { return false }
+}
+
+// 目录里「真正算数的页」有几张(序号文件名 + 完好)
+const wnacgCountPages = (folder) => {
+  try {
+    let n = 0
+    for (const name of fs.readdirSync(folder)) {
+      if (!/^(\d+)\.[a-z0-9]+$/i.test(name)) continue
+      if (wnacgPageOk(path.join(folder, name))) n += 1
+    }
+    return n
+  } catch (e) { return 0 }
+}
+
 // 这条任务已经下好了哪些页(按 001.jpg 这种序号文件名判断)—— 断点续传的依据
 const wnacgExistingPages = (folder) => {
   const out = new Set()
@@ -7618,7 +7798,7 @@ const wnacgExistingPages = (folder) => {
     for (const name of fs.readdirSync(folder)) {
       const m = /^(\d+)\.[a-z0-9]+$/i.exec(name)
       if (!m) continue
-      try { if (fs.statSync(path.join(folder, name)).size > 0) out.add(Number(m[1]) - 1) } catch (e) { /* 忽略 */ }
+      try { if (wnacgPageOk(path.join(folder, name))) out.add(Number(m[1]) - 1) } catch (e) { /* 忽略 */ }
     }
   } catch (e) { /* 目录还不存在 */ }
   return out
@@ -7784,6 +7964,15 @@ const runWnacgJob = (rec, opts = {}) => {
         if (state.stopped) return paused({ saved: done })
         if (!alive()) return { ok: false, error: 'removed' }
         if (failed) return fail('第 ' + (failed.i + 1) + ' 页: ' + String((failed.err && failed.err.message) || failed.err), { saved: done, folder })
+        // ★★收尾对账(用户报的「绅士漫画没下完却显示已完成」):done 是**循环里自增的计数器**,
+        //   它完全可能和磁盘对不上 —— 写盘失败但仍增了数、页被别的东西删掉、
+        //   启动时 wnacgExistingPages 把半截文件也算成了「已下好」。
+        //   判定完成必须按「目录里真正完好的页」重数一遍,缺一页就不算完成。
+        const onDisk = wnacgCountPages(folder)
+        done = onDisk
+        if (onDisk < urls.length) {
+          return fail('还缺 ' + (urls.length - onDisk) + ' 页(目录里 ' + onDisk + '/' + urls.length + '),点「继续」补齐', { saved: onDisk, folder })
+        }
         return succeed({ folder, saved: done, total: urls.length })
       }
 
@@ -7941,11 +8130,35 @@ const runWnacgJob = (rec, opts = {}) => {
         })
         if (state.stopped) return paused()
         // 完整性校验:下完的字节数要和「远端整包」一致,否则算失败(下次会从断点续)
+        // ★ 只有 contentLen > 0 时才比得出来。站点换成 chunked(没有 content-length)时
+        //   contentLen 恒为 0,这一步整段跳过 —— 断流形成的**半截 zip** 于是被判成 done,
+        //   界面上就是「已完成」但打开是坏包、封面也取不出来(用户报的第一种现象)。
         if (contentLen > 0 && received < contentLen) {
           rec.bytes = received
           return fail('incomplete: ' + received + '/' + contentLen)
         }
+        if (contentLen <= 0) {
+          // 没有 content-length:用 zip 自己的目录(End of Central Directory)验一次。
+          // 半截包一定过不了;过不了就报失败(下次 Range 续传或整包重下)。
+          const okZip = await zipLooksComplete(filePath)
+          if (!okZip) {
+            rec.bytes = received
+            return fail('incomplete: ' + received + ' (zip 结构不完整)')
+          }
+        }
         rec.bytes = received
+        // ★ Server1/2 下回来的是单个 zip,没有「下载目录里的第一页」可以当封面 ——
+        //   以前这类任务的封面永远是**空白**(用户报的第二种现象)。
+        //   这里直接从包里取第一张图,写成 download-covers/<id>.<ext>,面板立刻能出图。
+        try {
+          const coverBuf = firstImageInArchive(filePath)
+          if (coverBuf) {
+            fs.mkdirSync(DOWNLOAD_COVER_DIR, { recursive: true })
+            const cf = path.join(DOWNLOAD_COVER_DIR, rec.id + '.' + coverExtOf('', 'x.jpg'))
+            fs.writeFileSync(cf, coverBuf)
+            rec.coverPath = cf
+          }
+        } catch (e) { /* 封面取不出来不影响下载本身 */ }
         return succeed({ folder: filePath, saved: 1, total: 1 })
 
       } finally {

@@ -100,6 +100,35 @@ const indexPad = (dir, total) => {
   const old = dir ? existingIndexWidth(dir) : 0
   return old > 0 ? old : Math.max(PAD_MIN, String(Math.max(0, Number(total) || 0)).length)
 }
+// 一页「算不算下好了」的判据(体积 + 图片魔数)。
+// ⚠ 以前只看 size > 0:下载中途被杀(或写盘到一半断电)会留下几 KB 的半截图,
+//   它照样被算成「已下好」—— 于是整本被判 done、封面用那张半截图(空白/破图)、
+//   阅读器打开也是破图。EH 的图最小也有几 KB,< 512B 一律当没下好;
+//   头 4 字节再按图片魔数校验一次,纯文本 / HTML 错误页绝不会被当成漫画页。
+const MIN_PAGE_BYTES = 512
+// ⚠ 只看魔数,不能复用 isImageBuffer —— 那个函数带「至少 1KB」的体积下限
+//   (它是给整包响应判真假的),拿 12 字节的头去喂它会**永远返回 false**。
+const isImageHead = (b) => {
+  if (!b || b.length < 3) return false
+  return (b[0] === 0xFF && b[1] === 0xD8) // JPEG
+    || (b[0] === 0x89 && b[1] === 0x50) // PNG
+    || (b[0] === 0x47 && b[1] === 0x49 && b[2] === 0x46) // GIF
+    || b.toString('ascii', 0, 4) === 'RIFF' // WEBP
+    || (b[0] === 0x42 && b[1] === 0x4D) // BMP
+}
+const pageFileOk = (full, size) => {
+  const n = Number(size)
+  if (!Number.isFinite(n) || n < MIN_PAGE_BYTES) return false
+  try {
+    const fd = fs.openSync(full, 'r')
+    try {
+      const head = Buffer.alloc(12)
+      fs.readSync(fd, head, 0, 12, 0)
+      return isImageHead(head)
+    } finally { fs.closeSync(fd) }
+  } catch (e) { return true } // 读不了头(被占用/权限)就按体积判,别把正常页判死
+}
+
 // 目录里「序号 → 文件名」的索引。按**数值**归一,位数不同也认:
 // 老版本写过 001.jpg、新版本写 0001.jpg,续传必须两种都当「已下好」,否则就是整本重下留两套文件。
 const buildExistingIndex = (dir) => {
@@ -316,8 +345,15 @@ const runGalleryDownload = async ({
   dir = resolvedDir
   fs.mkdirSync(dir, { recursive: true })
 
+  // ★★真实总页数:EH 自己给的「of N images」是**权威值**,优先于调用方传进来的 pageCount。
+  //   linkStats.imageCount 由 listGalleryPageLinks 从第 0 个缩略图分页的 "Showing a - b of N images" 解析而来。
+  //   以前这里只认 knownPageCount(前端从书架带过来的),从在线搜索结果、详情页、阅读器发起的下载
+  //   一路传 0,于是 total 缩成 links.length —— 少收几页时**根本发现不了缺口**(完成判定只能看 failed),
+  //   用户看到的就是「明明没下完却显示已完成 + 封面空白」。
+  const ehImageCount = Math.max(0, Number(linkStats && linkStats.imageCount) || 0)
+  const pageCount = Math.max(ehImageCount, Math.max(0, Number(knownPageCount) || 0))
   // links 可能少收(EH 限速/反爬时静默丢页):与 EH 标注页数取大,计数不会出现 done > total
-  const total = Math.max(links.length, Number(knownPageCount) || 0)
+  const total = Math.max(links.length, pageCount)
   // 断点续传的初始计数:**先扫一遍目录里已下好的页**,让进度从真实值开始。
   // ⚠ 只统计「落在 1..total 序号范围内」的文件 —— 以前是 /^0*\d+\./ 全收,
   //   目录里混进超范围的旧文件(换过位数/换过总页数)就会让 done 虚高,把缺口盖住。
@@ -333,7 +369,8 @@ const runGalleryDownload = async ({
         const n = Number(m[1])
         if (!Number.isFinite(n) || n < 1 || n > total) continue
         const st = fs.statSync(path.join(dir, f))
-        if (st.size > 0) { havePage.add(n); existingDone += 1; existingBytes += st.size }
+        // ★ 半截文件不算数(pageFileOk 见上):否则「3 KB 的残图」会让整本 done 且封面空白
+        if (pageFileOk(path.join(dir, f), st.size)) { havePage.add(n); existingDone += 1; existingBytes += st.size }
       }
     }
   } catch (e) { /* 读不了就按 0 开始,不影响下载 */
@@ -341,7 +378,7 @@ const runGalleryDownload = async ({
   const update = {
     total, done: existingDone, failed: 0, bytes: existingBytes,
     // EH 标注的真实页数(links 可能少收):上层用它持久化 pageCount,续传时不再丢
-    imageCount: Number(knownPageCount) || 0
+    imageCount: pageCount
   }
   onProgress({ ...update, dir })
 
@@ -367,8 +404,9 @@ const runGalleryDownload = async ({
         const existing = existingIndex.get(index) || null
         if (existing) {
           const st = fs.statSync(path.join(dir, existing))
-          if (st.size > 0) { havePage.add(index); onProgress({ ...update, dir }); continue }
-          // 空壳文件(上次下到一半被中断):先删掉,免得这一页最后留下 001.jpg + 0001.jpg 两份
+          // ★ 用 pageFileOk 而不是 size > 0:半截文件要继续下,不能当成「已下好」跳过
+          if (pageFileOk(path.join(dir, existing), st.size)) { havePage.add(index); onProgress({ ...update, dir }); continue }
+          // 空壳 / 半截文件(上次下到一半被中断):先删掉,免得这一页最后留下 001.jpg + 0001.jpg 两份
           try { fs.rmSync(path.join(dir, existing), { force: true }) } catch (e) { /* 删不掉就让它留着 */ }
         }
         // 取图 + 下载;失败就按 JHenTai 的办法「重取一次图片页」换一个 H@H 节点重试

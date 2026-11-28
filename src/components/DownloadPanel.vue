@@ -66,8 +66,12 @@
         ></el-button>
         <!-- 封面:左键 = 预览已下好的页。is-pending = 还没下完:封面做模糊 + 压暗 -->
         <div class="download-card-cover" :class="{ 'is-pending': tv.pending }" :title="tv.task.source === 'wnacg' && !tv.task.dir ? (tv.task.filePath || tv.task.title) : $t('m.downloadPreviewHint')" @click="onCoverClick(tv.task)">
+          <!-- ★ :key 绑地址:换源(本地→远端→加 nonce 重拉)时 Vue 会复用同一个 <img>,
+               浏览器还挂着旧 URL 的失败状态,新地址根本不会被请求 —— 封面就一直空白。
+               coverFailed = 三次都失败,此时不再渲染 img(否则会留一张破图),改画灰底占位。 -->
           <img
-            v-if="(tv.task.coverPath || tv.task.cover) && !tv.coverFailed"
+            v-if="tv.coverSrc && !tv.coverFailed"
+            :key="tv.coverSrc"
             :src="tv.coverSrc"
             loading="lazy"
             @error="$emit('cover-error', tv.task)"
@@ -83,15 +87,15 @@
                   :width="40"
                   :stroke-width="4"
                   :show-text="false"
-                  :status="tv.task.status === 'failed' ? 'exception' : ''"
+                  :status="tv.effectiveStatus === 'failed' ? 'exception' : ''"
                 />
                 <!-- 暂停/继续:EH 与绅士漫画都支持(后端都能在页边界停下来、按文件名续传) -->
                 <span
                   class="download-card-action"
-                  :title="tv.task.status === 'downloading' ? $t('m.pauseTask') : $t('m.resumeTask')"
-                  @click.stop="$emit('task-action', tv.task, tv.task.status === 'downloading' ? 'pause' : 'resume')"
+                  :title="tv.effectiveStatus === 'downloading' ? $t('m.pauseTask') : $t('m.resumeTask')"
+                  @click.stop="$emit('task-action', tv.task, tv.effectiveStatus === 'downloading' ? 'pause' : 'resume')"
                 >
-                  <el-icon :size="20"><component :is="tv.task.status === 'downloading' ? MdPause : MdPlay" /></el-icon>
+                  <el-icon :size="20"><component :is="tv.effectiveStatus === 'downloading' ? MdPause : MdPlay" /></el-icon>
                 </span>
               </div>
               <div class="download-card-count">
@@ -135,7 +139,7 @@
             </span>
             <span v-if="tv.task.bytes > 0" class="download-size" :title="tv.task.bytes + ' bytes'">{{ tv.sizeText }}</span>
             <span v-if="tv.task.movedTo" class="download-moved" :title="tv.task.movedTo">{{ $t('m.downloadMoved') }}</span>
-            <span v-else class="download-status" :class="'is-' + tv.task.status">{{ tv.statusText }}</span>
+            <span v-else class="download-status" :class="'is-' + (tv.effectiveStatus || tv.task.status)">{{ tv.statusText }}</span>
           </div>
           <div class="download-foot">
             <span class="download-card-time">{{ tv.timeText }}</span>
@@ -145,7 +149,7 @@
                 :percentage="tv.percent"
                 :stroke-width="4"
                 :show-text="false"
-                :status="tv.task.status === 'done' ? 'success' : ''"
+                :status="tv.effectiveStatus === 'done' ? 'success' : ''"
               />
               <span
                 v-if="tv.hintText"

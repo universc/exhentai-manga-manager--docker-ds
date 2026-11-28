@@ -914,6 +914,9 @@ export default defineComponent({
       autoCollectionVisible: false,
       // 封面加载失败的任务(网络/代理挂了):{ [taskId]: true },失败就退回灰底占位,不显示破图
       failedCovers: {},
+      // 封面换源次数:{ [taskId]: n }。本地图坏了/远端图坏了时换个地址再试,
+      // 否则一张坏图会一直被浏览器缓存成「加载失败」,封面永远空白。
+      downloadCoverRetry: {},
       // 在线列表:改每页数量等操作期间先压住「自动补页」,避免自激循环(改完 1 秒后恢复)
       suppressOnlineAppend: false,
       // 在线列表:正在「清空后重新加载」(排序/搜索/重新加载)。
@@ -1099,8 +1102,9 @@ export default defineComponent({
     resumableDownloadCount () {
       // 已移到库里的记录不给「继续」:它的 dir 指向库里那本书,续传会往书里写多余页
       // 绅士漫画任务现在也支持暂停/继续了(后端按文件名跳过已下好的页,断点续传)
+      // ★ 用有效状态:后端漏判成 done、但实际缺页的记录也要能「继续」
       return (this.downloadRecords || []).filter(t =>
-        !t.movedTo && ['paused', 'failed', 'waiting'].includes(t.status)).length
+        !t.movedTo && ['paused', 'failed', 'waiting'].includes(this.downloadEffectiveStatus(t))).length
     },
     previewDoneCount () {
       return (this.downloadPreviewFiles || []).filter(Boolean).length
@@ -1130,24 +1134,32 @@ export default defineComponent({
     },
     // 两个右栏的左右顺序:按打开顺序排(每次打开都重新排到最右),都没开过时默认详细信息在左
     downloadTaskViews () {
-      return (this.downloadRecords || []).map((task) => ({
-        id: task.id,
-        task,
-        coverSrc: this.downloadCoverSrc(task),
-        coverFailed: !!this.failedCovers[task.id],
-        percent: this.downloadPercent(task),
-        canMove: this.canMoveDownload(task),
-        // 「删除记录和文件」:站点任务只有盘上还有文件时才给这颗按钮(已移进书库的不给)
-        canDeleteFiles: task.source !== 'wnacg' || (!task.movedTo && !!(task.dir || task.filePath)),
-        tags: this.downloadTaskTags(task),
-        sizeText: this.downloadSizeText(task.bytes),
-        timeText: this.downloadTimeText(task),
-        statusText: this.downloadStatusText(task.status),
-        hintText: this.downloadHintText(task),
-        pending: task.status !== 'done',
-        // 绅士漫画任务在标签行显示「绅士漫画 · 线路」,只读展示、点了不触发 EH 标签搜索
-        wnacgTag: this.wnacgTaskTag(task),
-      }))
+      return (this.downloadRecords || []).map((task) => {
+        const effectiveStatus = this.downloadEffectiveStatus(task)
+        return {
+          id: task.id,
+          task,
+          coverSrc: this.downloadCoverSrc(task),
+          // 彻底放弃(本地与远端都试过)才为 true:此时模板画灰底占位,不再摆一张破图
+          coverFailed: !!this.failedCovers[task.id],
+          percent: this.downloadPercent(task),
+          canMove: this.canMoveDownload(task),
+          // 「删除记录和文件」:站点任务只有盘上还有文件时才给这颗按钮(已移进书库的不给)
+          canDeleteFiles: task.source !== 'wnacg' || (!task.movedTo && !!(task.dir || task.filePath)),
+          tags: this.downloadTaskTags(task),
+          sizeText: this.downloadSizeText(task.bytes),
+          timeText: this.downloadTimeText(task),
+          // ★ 用「有效状态」而不是原始状态:后端漏判(标 done 但只有 20/75)的记录
+          //   在界面上必须显示成「失败/未完成」,并且能点「继续」补齐。
+          statusText: this.downloadStatusText(effectiveStatus),
+          // DownloadPanel 模板里用:进度条颜色 / 圆环状态 / 暂停⇄继续 按钮都按它走
+          effectiveStatus,
+          hintText: this.downloadHintText(task),
+          pending: effectiveStatus !== 'done',
+          // 绅士漫画任务在标签行显示「绅士漫画 · 线路」,只读展示、点了不触发 EH 标签搜索
+          wnacgTag: this.wnacgTaskTag(task),
+        }
+      })
     },
     // 预览页视图模型：页码状态/文案一次算好
     previewViews () {
@@ -5420,18 +5432,38 @@ export default defineComponent({
         readCount: 0
       }, false)
     },
-    // 封面地址:coverPath 可能是本地绝对路径,也可能已经是 /api/file?path=... 的 URL
-    // (web-ipc 会把响应里的本地路径改写成 URL)。已经是 URL 就原样用,
+    // 封面地址(下载记录面板)。coverPath 可能是本地绝对路径,也可能已经是
+    // /api/file?path=... 的 URL(web-ipc 会把本地路径改写成 URL):已经是 URL 就原样用,
     // 再 encodeURIComponent 一次会变成 %252F —— 直接 404,整排封面变灰。
+    //
+    // 三级换源,解决「下载完成但封面是空白」:
+    //   第 0 次 → 本地 coverPath(第一页 / zip 里取的图)
+    //   第 1 次 → 远端 cover(本地那张是半截文件 / 坏响应时才有意义)
+    //   第 2 次 → 放弃,画灰底占位(由 failedCovers 控制)
+    // ★ nonce:同一个地址失败过一次之后,Chromium 会把结果记住,不换 URL 就永远是破图,
+    //   所以重试时带 ?r=N;同时模板上的 :key 绑 coverSrc,保证 <img> 真的重新发请求。
     downloadCoverSrc (task) {
-      const p = String((task && task.coverPath) || '')
-      if (p) return /^(https?:|data:|blob:|\/api\/)/i.test(p) ? p : this.assetUrl(p)
-      return (task && task.cover) || ''
+      if (!task) return ''
+      const tried = Number(this.downloadCoverRetry[task.id] || 0)
+      const local = String(task.coverPath || '')
+      const remote = String(task.cover || '')
+      // 第 0 次优先本地;之后换远端;远端也没有就继续用本地(重试一次,可能是写盘还没完)
+      const raw = tried === 0 ? (local || remote) : (remote || local)
+      if (!raw) return ''
+      const abs = /^(https?:|data:|blob:|\/api\/)/i.test(raw) ? raw : this.assetUrl(raw)
+      // file:// 的本地图不参与 nonce 重试(拼参数会让路径失效),换 source 就够了
+      if (!tried || !/^(https?:|\/api\/)/i.test(abs)) return abs
+      return abs + (abs.includes('?') ? '&' : '?') + 'r=' + tried
     },
-    // 封面加载失败(代理挂了 / EH 换图 / 网络不通):记下来,退回灰底占位,不留破图
+    // 封面加载失败:先换源重试(本地 → 远端 → nonce 重拉),两次都失败才退回灰底占位。
     onDownloadCoverError (task) {
       if (!task || !task.id) return
-      this.failedCovers = { ...this.failedCovers, [task.id]: true }
+      const tried = Number(this.downloadCoverRetry[task.id] || 0)
+      if (tried >= 2) {
+        this.failedCovers = { ...this.failedCovers, [task.id]: true }
+        return
+      }
+      this.downloadCoverRetry = { ...this.downloadCoverRetry, [task.id]: tried + 1 }
     },
     // 下载记录里显示的漫画标签(下载时存下来的画廊 tags):
     // 拍平成 [{ text, full, ns }],text 给 chip 显示、full 是「命名空间:标签」用于悬浮提示、
@@ -5467,7 +5499,8 @@ export default defineComponent({
     // 能不能「移动」:只有**下载完成**的任务才给移(暂停/失败/下载中的都不动)。
     // 绅士漫画的逐页图是目录、Server1/2 是单个 zip,两者都能移进本地库(走 wnacg-download-move)。
     canMoveDownload (task) {
-      if (!task || task.status !== 'done' || task.movedTo) return false
+      // ★ 有效状态:没真正下完的不许「移动」(会把缺页的目录搬进书库)
+      if (!task || this.downloadEffectiveStatus(task) !== 'done' || task.movedTo) return false
       if (task.source === 'wnacg') return !!(task.dir || task.filePath)
       return !!task.dir
     },
@@ -5906,15 +5939,36 @@ export default defineComponent({
       if (ref && typeof ref.deleteLocalBook === 'function') return ref.deleteLocalBook(book)
     },
     downloadPercent (task) {
-      // 绅士漫画:逐页图按页、Server1/2 按已收字节,主进程直接给 percent
-      if (task && task.source === 'wnacg') {
-        if (task.status === 'done') return 100
-        const p = Number(task.percent) || 0
-        if (p > 0) return Math.min(100, p)
-      }
+      if (!task) return 0
+      // ★「done 但页数不够」的记录一律不显示 100%:
+      //   截图里的「已完成 + 20/75」就是这种自相矛盾的状态(老记录 / 后端判定漏网)。
+      //   进度只认真实下好的页,失败页**不算进度**(以前 done+failed 一起算,
+      //   75 页里 20 页好、55 页坏,进度条照样 100% 且是绿的)。
       const total = Number(task.total) || 0
+      const done = Number(task.done) || 0
+      const short = total > 0 && done < total
+      // 绅士漫画:逐页图按页、Server1/2 按已收字节,主进程直接给 percent
+      if (task.source === 'wnacg') {
+        if (task.status === 'done' && !short) return 100
+        const p = Number(task.percent) || 0
+        if (total > 0) return Math.min(99, Math.round((done / total) * 100))
+        if (p > 0) return Math.min(short ? 99 : 100, p)
+        return task.status === 'done' && !short ? 100 : 0
+      }
       if (!total) return task.status === 'done' ? 100 : 0
-      return Math.min(100, Math.round(((task.done + task.failed) / total) * 100))
+      const pct = Math.round((done / total) * 100)
+      // 没真正下完就封顶 99%,不给一个「满绿」的假象
+      return Math.min(task.status === 'done' && !short ? 100 : 99, pct)
+    },
+    // 界面上该显示的状态:后端标了 done、但磁盘页数明显不够时,按「未完成」显示。
+    // 这样「20/75 已完成」不会再有,而是「20/75 未完成」并提示点继续。
+    downloadEffectiveStatus (task) {
+      if (!task) return 'downloading'
+      if (task.status !== 'done') return task.status
+      const total = Number(task.total) || 0
+      const done = Number(task.done) || 0
+      if (total > 0 && done < total) return 'failed'
+      return 'done'
     },
     // 失败原因说人话(noPages 这种内部代号用户看不懂)。
     // ⚠️ 下载记录界面以前把原始错误(英文的网络报错)直接铺在界面上,用户看不懂 ——
@@ -6017,6 +6071,13 @@ export default defineComponent({
           n: task.missing | 0,
           ranges: task.missingRanges || ''
         })
+      }
+      // ★ 后端标了 done、但页数明显不够(老记录 / 漏判):也要明说缺多少,
+      //   否则界面上就是「20/75 已完成」这种自相矛盾的状态(用户截图里的那种)。
+      const total = Number(task.total) || 0
+      const done = Number(task.done) || 0
+      if (task.status === 'done' && total > 0 && done < total) {
+        return this.$t('m.downloadMissingShort', { n: total - done, ranges: '' })
       }
       // 站点级封禁/IP 限速:照 JHenTai 的 pause 语义停在「等待中」,文案要说清「不是坏了,是等解封」
       if (task.status === 'waiting' && task.error === 'banned') return this.$t('m.downloadErrBannedShort')
