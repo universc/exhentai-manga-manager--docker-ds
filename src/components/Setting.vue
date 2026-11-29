@@ -151,8 +151,6 @@
                 <template #append><el-button :loading="proxyTesting" @click="testProxy">{{$t('m.test')}}</el-button></template>
               </el-input>
             </div>
-            <!-- 网页版跑在 Docker 里:localhost 不是宿主机,单独提示一句(踩过坑) -->
-            <div v-if="isWebMode" class="setting-hint">{{$t('m.proxyDockerHint')}}</div>
           </el-col>
         </el-row>
         <!-- 回收站:删除的漫画先移到这里,可随时恢复(桌面版/网页版都显示 —— 网页版正是以前永久删除的重灾区) -->
@@ -3868,8 +3866,7 @@ const testProxy = async () => {
     if (r && r.ok) {
       printMessage('success', t('c.proxyWorking') + ` (${r.proxy}, HTTP ${r.status}, ${r.ms}ms)`)
     } else {
-      // hint 是后端针对「Docker 里填 localhost」给的正确写法,跟在错误后面一起显示
-      printMessage('error', t('c.proxyNotWorking') + (r && r.error ? ' — ' + r.error : '') + (r && r.hint ? ';' + r.hint : ''))
+      printMessage('error', t('c.proxyNotWorking') + (r && r.error ? ' — ' + r.error : ''))
     }
   } catch (e) {
     printMessage('error', t('c.proxyNotWorking') + ' — ' + String((e && e.message) || e))

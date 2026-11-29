@@ -4600,19 +4600,7 @@ ipcMain.handle('test-proxy', async (event, arg) => {
       if (codes.length) return codes.join('/')
       return String(e.message || e)
     })()
-    // 网页版跑在 Docker 里:localhost / 127.0.0.1 指的是**容器自己**,不是 NAS 宿主机。
-    // 这是最容易踩的坑(宿主机上 mihomo 明明在 0.0.0.0:7890 监听,容器里却 ECONNREFUSED),
-    // 失败时直接把正确写法给出来,别只丢一句 ECONNREFUSED。
-    let hint = ''
-    if (WEB_MODE && proxy) {
-      try {
-        const host = new URL(ehLogin.normalizeProxyUrl(proxy)).hostname
-        if (/^(localhost|127\.0\.0\.1|::1|\[::1\])$/i.test(host)) {
-          hint = '容器里的 localhost 是容器自己。代理在 NAS 上就填 NAS 的局域网 IP(如 http://192.168.1.10:7890)'
-        }
-      } catch (err) { /* 代理地址本身不合法:交给上面的 error 文案 */ }
-    }
-    return { ok: false, status: 0, ms: Date.now() - started, error: errDetail, proxy: proxy || '(未设置,直连)', hint }
+    return { ok: false, status: 0, ms: Date.now() - started, error: errDetail, proxy: proxy || '(未设置,直连)' }
   }
 })
 

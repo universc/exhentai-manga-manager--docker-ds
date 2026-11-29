@@ -426,7 +426,6 @@
     "theme": "主題",
     "like": "格式為",
     "proxy": "代理伺服器",
-    "proxyDockerHint": "網頁版跑在 Docker 容器裡:localhost / 127.0.0.1 指的是容器自己,不是 NAS 主機。代理裝在 NAS 上就填 NAS 的區域網路 IP(例:http://192.168.1.10:7890)。",
     "rebuildWarning": "此動作將重建漫畫庫並清空元數據",
     "rebuildShort": "重建庫",
     "rebuildOneWarn": "重建「{name}」會清空這個庫的書架資料與封面(磁碟上的漫畫不動),確定重建?",

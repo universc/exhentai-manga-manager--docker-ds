@@ -16,14 +16,8 @@
 - 失败原因会把 `AggregateError` 扒成具体 code(`ECONNREFUSED` / `ETIMEDOUT` …),
   不再只显示三个字的 "AggregateError"。
 
-### 改进:网页版(Docker)下的 localhost 提示
-
-容器的网络是 `exhentai-manga-manager_default`(172.19.0.x),`localhost` = **容器自己**;
-NAS 宿主机上的代理明明在 `*:7890` 监听,容器里连它却是 ECONNREFUSED ——
-这也是「填 `192.168.1.10:7890` 能用、填 `localhost:7890` 不能用」的唯一原因。
-
-- 设置页代理输入框下面加了一行说明(仅网页版显示);
-- 测试失败且代理主机是回环地址时,提示里直接给出正确写法(NAS 局域网 IP)。
+> 顺带查明:`localhost:7890` 在容器里指的是**容器自己**(`exhentai-manga-manager_default`,
+> 172.19.0.x),宿主机上的代理要填 NAS 的局域网 IP —— 界面不再为此加提示。
 
 ## v1.19.5(2026-11-29)
 
