@@ -3,6 +3,35 @@ import { ElMessage } from 'element-plus'
 import { catDisplayName, resolveCatKey, withCategoryTag } from './utils.js'
 import { runBookAiTask } from './aiTasks.js'
 
+// ---------- 提示(Toast)去重与限流 ----------
+// 用户报「通知堵塞」:连点按钮 / 批量失败时,以前每来一条就 ElMessage.closeAll() 再弹一条,
+// 结果是上一条被硬关掉、新的立刻顶上来 —— 看起来像「消息卡住不动」或「闪一下就没」;
+// closeAll + 重新挂 DOM 在短时间内大量调用还会拖住主线程。
+// 现在:① 完全相同的文案 1.5s 内只弹一次;② 同时最多 3 条,超出关掉最老的一条(不是全关);
+//       ③ 每条自己到期关闭,不会因为新消息把还没看的内容顶掉。
+const toastLive = [] // { key, at, handle }
+const TOAST_MAX_LIVE = 3
+const TOAST_DEDUPE_MS = 1500
+const toastPrune = () => {
+  const now = Date.now()
+  for (let i = toastLive.length - 1; i >= 0; i--) {
+    if (now - toastLive[i].at > 8000) toastLive.splice(i, 1)
+  }
+}
+const toastShow = (type, msg) => {
+  toastPrune()
+  const key = String(type) + '|' + String(msg)
+  const now = Date.now()
+  const dup = toastLive.find(t => t.key === key && now - t.at < TOAST_DEDUPE_MS)
+  if (dup) return
+  while (toastLive.length >= TOAST_MAX_LIVE) {
+    const oldest = toastLive.shift()
+    try { if (oldest && oldest.handle && typeof oldest.handle.close === 'function') oldest.handle.close() } catch (e) { /* 忽略 */ }
+  }
+  const handle = ElMessage[type] ? ElMessage[type]({ message: msg, offset: 50 }) : ElMessage({ message: msg, offset: 50 })
+  toastLive.push({ key, at: now, handle })
+}
+
 export const useAppStore = defineStore('appStore', {
   state: () => ({
     cat2letter: {
@@ -308,16 +337,13 @@ export const useAppStore = defineStore('appStore', {
       return this.isVisibleBook(book)
     },
     printMessage(type, msg) {
-      ElMessage.closeAll()
+      // 去重 + 最多 3 条同时在场(见文件顶部 toastShow 的说明)。
       // ⚠ 不要传 zIndex: 3001 —— 经核对 element-plus 源码,这个 prop 是**摆设**:
       //   message.mjs 里声明了 zIndex prop,但 message2.mjs 的 customStyle
       //   只写 `zIndex: currentZIndex.value`(全局递增计数,基数 2000),
       //   **从不读取 props.zIndex**。所以传了也不生效。
       //   抬高层级改用全局 CSS(见 App.vue 里 .el-message 的覆盖)。
-      ElMessage[type]({
-        message: msg,
-        offset: 50
-      })
+      toastShow(type, msg)
     },
     returnFileNameWithExt (filepath) {
       return filepath.split(/[/\\]/).pop()

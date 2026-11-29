@@ -454,6 +454,7 @@
         @preview-page="openDownloadPageInReader"
         @preview-img-error="onPreviewImgError"
         @retry-img="retryPreviewImg"
+        @restart-book="confirmRestartDownload(previewTask)"
         @open-setting="openDownloadSetting"
       />
     </template>
@@ -936,6 +937,8 @@ export default defineComponent({
       previewTask: null,
       downloadPreviewFiles: [],
       previewRefreshTimer: null,
+      // 单页重下进行中的页码(1 基 → 时间戳):格子显示转圈,结果由 eh-download-page-result 收回
+      previewPageBusy: {},
       torrentDialogVisible: false,
       torrentLoading: false,
       torrentList: [],
@@ -1169,6 +1172,8 @@ export default defineComponent({
         src: f ? this.previewImgSrc(f, i) : '',
         imgFailed: !!this.previewImgFailed[i],
         ready: !!f,
+        // 这一页正在「重新下载」:格子上转圈,别再显示成「失败」(点了没反应的感觉就是这么来的)
+        busy: !!this.previewPageBusy[i],
         state: this.previewPageState(i),
         stateText: this.previewPageStateText(i),
       }))
@@ -1859,6 +1864,14 @@ export default defineComponent({
     ipcRenderer.on('eh-download-done', (event, task) => this.upsertDownloadRecord(task))
     ipcRenderer.on('eh-download-removed', (event, arg) => this.removeDownloadRecord(arg && arg.id))
     ipcRenderer.on('eh-download-cleared', () => this.clearDownloadRecordsLocal())
+    // 单页重下的结果(网页版/远程模式走 SSE,桌面版走 webContents.send)
+    ipcRenderer.on('eh-download-page-result', (event, res) => this.onPageRedownloadResult(res))
+    // SSE 断线重连:断线期间的事件补不回来,重连后必须把任务记录整体拉一次,
+    // 否则面板会永远停在断线前的进度(看起来就是「通知堵住了」)
+    this._onSseResync = () => {
+      if (this.downloadPanelVisible || (this.downloadRecords || []).length) this.refreshDownloadRecords()
+    }
+    window.addEventListener('emm-sse-resync', this._onSseResync)
     this.refreshDownloadRecords()
     ipcRenderer.on('send-message', (event, arg) => {
       if (arg === 'Scan complete') {
@@ -2041,6 +2054,7 @@ export default defineComponent({
     if (this._searchBoxObserver) { this._searchBoxObserver.disconnect(); this._searchBoxObserver = null }
     if (this._searchPopperRaf) { cancelAnimationFrame(this._searchPopperRaf); this._searchPopperRaf = null }
     clearTimeout(this._searchPopperTimer)
+    if (this._onSseResync) { window.removeEventListener('emm-sse-resync', this._onSseResync); this._onSseResync = null }
   },
   methods: {
     // 取标签翻译词库(主进程下载 + 缓存)。失败就保持原始标签,不打扰用户。
@@ -5218,6 +5232,8 @@ export default defineComponent({
     async openDownloadPreview (task) {
       if (!task) return
       this.previewTask = task
+      // 换了一本:上一本的「重下中」标记跟着清掉(结果事件是按 id 回来的,别串台)
+      this.previewPageBusy = {}
       // 先把「整本有多少页」摆出来(哪怕一张都还没下、目录还没解析出来),
       // 之后每次刷新只替换内容,格子数量不变 —— 这就是「全部图片都在位」。
       this.downloadPreviewFiles = Array.from({ length: Math.max(0, Number(task.total) || 0) }, () => null)
@@ -5226,6 +5242,7 @@ export default defineComponent({
     closeDownloadPreview () {
       this.previewTask = null
       this.downloadPreviewFiles = []
+      this.previewPageBusy = {}
     },
     async refreshDownloadPreview () {
       const t = this.previewTask
@@ -5260,6 +5277,8 @@ export default defineComponent({
     // 预览格子的状态:已下好 / 失败 / 下载中 / 未开始
     previewPageState (index) {
       if ((this.downloadPreviewFiles || [])[index]) return 'done'
+      // 正在单页重下:优先显示「下载中」,不要把用户点过的那一格继续标成失败
+      if (this.previewPageBusy && this.previewPageBusy[index]) return 'waiting'
       if ((this.previewFailedIndexes || []).includes(index)) return 'failed'
       const status = this.previewTask && this.previewTask.status
       if (status === 'downloading') return 'waiting'
@@ -5270,7 +5289,11 @@ export default defineComponent({
     previewPageStateText (index) {
       const state = this.previewPageState(index)
       if (state === 'failed') return this.$t('m.downloadStatusFailed')
-      if (state === 'waiting') return this.$t('m.downloadStatusDownloading')
+      if (state === 'waiting') {
+        // 用户刚点过「重新下载」的那一格:说清楚是「重下中」,而不是笼统的「下载中」
+        if (this.previewPageBusy && this.previewPageBusy[index]) return this.$t('m.previewRedownloading')
+        return this.$t('m.downloadStatusDownloading')
+      }
       if (state === 'pending') {
         const status = this.previewTask && this.previewTask.status
         return status === 'paused' ? this.$t('m.downloadStatusPaused') : this.$t('m.downloadStatusWaiting')
@@ -5681,29 +5704,67 @@ export default defineComponent({
       })
       this.$contextmenu({ x: e.x, y: e.y, items })
     },
-    // 单页重新下载:只重下这一页(覆盖同名文件),其它页不动
+    // 单页重新下载:只重下这一页(覆盖同名文件),其它页不动。
+    // ★后端已改成「立刻返回、后台下载」:这里只负责入队 + 打上「重下中」标记,
+    //   最终成败由 eh-download-page-result 推回来(见 onPageRedownloadResult)。
+    //   旧实现要等一次「收全本页链接」,站点一慢就是几分钟没有任何反馈 —— 用户以为按钮坏了。
     async redownloadPreviewPage (task, index) {
       if (!task || index == null) return
+      if (this.previewPageBusy[index]) return
       this.printMessage('info', this.$t('m.previewRedownloadPageRunning', { n: index + 1 }))
+      const stamp = Date.now()
+      this.previewPageBusy = { ...this.previewPageBusy, [index]: stamp }
+      // 兜底:后端进程重启/事件丢了,3 分钟后自己把转圈收掉,不能永远转
+      setTimeout(() => {
+        if (this.previewPageBusy[index] !== stamp) return
+        const next = { ...this.previewPageBusy }
+        delete next[index]
+        this.previewPageBusy = next
+      }, 180000)
       try {
         const r = await ipcRenderer.invoke('eh-download-page-by-index', { id: task.id, index })
-        if (r && r.ok) {
-          this.printMessage('success', this.$t('m.previewRedownloadPageDone', { n: index + 1 }))
-          // 预览图是按文件路径缓存的:换个 nonce 强制重新加载这一格
-          this.previewImgNonce = { ...this.previewImgNonce, [index]: Date.now() }
-          this.previewImgFailed = { ...this.previewImgFailed, [index]: false }
-          this.refreshDownloadPreview()
-        } else {
-          this.handleDownloadError(r)
-        }
+        if (r && r.ok) return // 已入队(可能被合并):等结果事件
+        const next = { ...this.previewPageBusy }
+        delete next[index]
+        this.previewPageBusy = next
+        this.handleDownloadError(r)
       } catch (e) {
+        const next = { ...this.previewPageBusy }
+        delete next[index]
+        this.previewPageBusy = next
         this.printMessage('error', this.ipcErrorText(e))
       }
     },
+    // 单页重下的最终结果(后端后台跑完推过来)
+    onPageRedownloadResult (res) {
+      if (!res || !res.id || res.index == null) return
+      const idx = Number(res.index)
+      if (idx in this.previewPageBusy) {
+        const next = { ...this.previewPageBusy }
+        delete next[idx]
+        this.previewPageBusy = next
+      }
+      const inPreview = !!(this.previewTask && this.previewTask.id === res.id)
+      if (res.ok) {
+        this.printMessage('success', this.$t('m.previewRedownloadPageDone', { n: idx + 1 }))
+        if (inPreview) {
+          // 预览图是按文件路径缓存的:换个 nonce 强制重新加载这一格
+          this.previewImgNonce = { ...this.previewImgNonce, [idx]: Date.now() }
+          this.previewImgFailed = { ...this.previewImgFailed, [idx]: false }
+          this.refreshDownloadPreview()
+        }
+      } else {
+        const reason = this.downloadErrorText(res.error) || String(res.error || '')
+        this.printMessage('error', this.$t('m.previewRedownloadPageFailed', { n: idx + 1 }) + (reason ? ': ' + reason : ''))
+      }
+      // 后端已按磁盘重数过这条记录(✗ / done / missing 都变了):拉一次最新状态
+      this.refreshDownloadRecords()
+    },
     // 整本重新下载:先确认(会删掉已经下好的文件从头下),再走 eh-download-action 的 restart
     async confirmRestartDownload (task) {
+      if (!task) return
       try {
-        await ElMessageBox.confirm(this.$t('m.downloadRestartConfirm'), this.$t('m.previewRedownload'), { type: 'warning' })
+        await ElMessageBox.confirm(this.$t('m.downloadRestartConfirm'), this.$t('m.previewRedownloadAll'), { type: 'warning' })
       } catch (err) { return }
       let r = null
       try {
@@ -5984,7 +6045,7 @@ export default defineComponent({
       if (/could not be cloned|not cloneable|could not be cloned\./i.test(s)) return this.$t('m.errIpcClone')
       if (/ENOENT|no such file|not exist/i.test(s)) return this.$t('m.errFileNotFound')
       if (/EPERM|EACCES|permission denied|operation not permitted/i.test(s)) return this.$t('m.errPermission')
-      if (/ETIMEDOUT|timed?\s?out|timeout/i.test(s)) return this.$t('m.errTimeout')
+      if (/ETIMEDOUT|timed?\s?out|timeout|超时|504/i.test(s)) return this.$t('m.errTimeout')
       return this.$t('m.errUnknown')
     },
     downloadErrorText (err) {
@@ -5998,6 +6059,8 @@ export default defineComponent({
       if (e === 'gp') return this.$t('m.downloadErrGpShort')
       // 取页链接一条都没收到:EH 限速 / 网络不通 —— 先说清原因,别让用户以为画廊没了
       if (e.startsWith('linksFailed')) return this.$t('m.downloadErrLinksFailed') + ' ' + e.replace(/^linksFailed:\s*/, '').slice(0, 100)
+      // 单页重下时没解析到这一页的缩略图(EH 限速 / 页面结构变化 / 页号越界)
+      if (e.startsWith('noThumbs')) return this.$t('m.downloadErrNoThumbs')
       if (e.startsWith('notImage')) return this.$t('m.downloadErrNotImage') + ' ' + e.replace(/^notImage:\s*/, '').slice(0, 120)
       // 后端返回的都是「代码」,这里必须一个不漏地翻成中文,绝不能把代码原样透出去。
       // 代码清单来自 index.js 的 eh-download-* 处理分支(见报告)。

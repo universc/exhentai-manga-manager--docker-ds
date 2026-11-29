@@ -454,16 +454,44 @@ const sanitizeSettingForViewer = (setting) => {
 }
 
 // ---------- SSE ----------
+// 每个浏览器标签页一条长连接。这里必须自己管住「死连接」和「慢客户端」:
+//   · 客户端关页面时 req 的 'close' 一定会来;但代理超时/断电/拔网线不会 ——
+//     以前只靠 req.on('close'),死连接会永远留在 Set 里,心跳每 25s 往一个已销毁的 socket 上写,
+//     Node 会异步 emit 'error',没人监听就是 uncaughtException(进程退出,浏览器一直转圈)。
+//   · 慢客户端(标签页被浏览器节流/手机切后台)会让 res.write 的缓冲区无限涨,内存一路飙,
+//     最后整进程 GC 停顿 —— 界面「点不动」的另一种成因。
+// 现在:error/close/aborted 都摘链;写之前看积压,超阈值先跳过本次推送、再超就断开这条连接;
+//       客户端总数也有上限,超出时踢掉最老的一条(同一标签页反复刷新不会越积越多)。
+// 当前所有 SSE 长连接(每个浏览器标签页一条)
 const sseClients = new Set()
+const SSE_MAX_CLIENTS = 32
+const SSE_SKIP_BUFFER = 1 * 1024 * 1024 // 积压 >1MB:这次推送直接跳过(客户端本来就追不上)
+const SSE_KILL_BUFFER = 4 * 1024 * 1024 // 积压 >4MB:认为这条连接已死,断开
+const sseDrop = (res) => {
+  if (!res) return
+  res._emmDead = true
+  sseClients.delete(res)
+  try { res.end() } catch (e) { /* 忽略 */ }
+}
+const sseWrite = (res, payload) => {
+  if (!res || res._emmDead) return false
+  try {
+    if (res.writableLength > SSE_KILL_BUFFER) { sseDrop(res); return false }
+    if (res.writableLength > SSE_SKIP_BUFFER) return false
+    res.write(payload)
+    return true
+  } catch (e) {
+    sseDrop(res)
+    return false
+  }
+}
 const broadcast = (channel, arg) => {
   const payload = `data: ${JSON.stringify({ channel, arg })}\n\n`
   // viewer(只读账户)不推送扫描/管理类消息,只保留阅读器图片等必要推送
   const isAdminOnly = channel === 'send-message' || channel === 'send-action'
-  for (const res of sseClients) {
-    try {
-      if (isAdminOnly && res._emmViewer) continue
-      res.write(payload)
-    } catch {}
+  for (const res of [...sseClients]) {
+    if (isAdminOnly && res._emmViewer) continue
+    sseWrite(res, payload)
   }
 }
 setBroadcast(broadcast)
@@ -477,20 +505,29 @@ app.get('/api/events', (req, res) => {
   const sess = sessionOf(req)
   res._emmViewer = !!sess && sess.role === 'viewer'
   res.writeHead(200, {
-    'Content-Type': 'text/event-stream',
-    'Cache-Control': 'no-cache',
+    'Content-Type': 'text/event-stream; charset=utf-8',
+    'Cache-Control': 'no-cache, no-transform',
     Connection: 'keep-alive',
     'X-Accel-Buffering': 'no',
   })
-  res.write('retry: 3000\n\n')
+  // 连接数上限:超出时踢最老的一条(刷新页面时旧连接可能还没被 GC)
+  if (sseClients.size >= SSE_MAX_CLIENTS) {
+    const oldest = sseClients.values().next().value
+    if (oldest) sseDrop(oldest)
+  }
   sseClients.add(res)
-  req.on('close', () => sseClients.delete(res))
+  res.write('retry: 3000\n\n')
+  // 告诉前端「这条流是通的」:断线重连后前端据此补一次任务记录(断线期间的事件是补不回来的)
+  sseWrite(res, `data: ${JSON.stringify({ channel: 'sse-ready', arg: { at: Date.now() } })}\n\n`)
+  const cleanup = () => { sseClients.delete(res) }
+  req.on('close', cleanup)
+  req.on('aborted', cleanup)
+  res.on('close', cleanup)
+  res.on('error', cleanup)
 })
 // 心跳,避免代理/浏览器把空闲连接掐掉
 setInterval(() => {
-  for (const res of sseClients) {
-    try { res.write(': ping\n\n') } catch {}
-  }
+  for (const res of [...sseClients]) sseWrite(res, ': ping\n\n')
 }, 25000).unref()
 
 // ---------- 登录 / 登出 / 当前用户 ----------
@@ -547,6 +584,26 @@ app.get('/api/info', (req, res) => {
 })
 
 // ---------- IPC 桥 ----------
+// 看门狗:浏览器对同一个源只有 6 条并发连接。任何一个 handler 永不返回,就永久占掉一条;
+// 占满 6 条之后,页面连 CSS、封面、SSE 都发不出去 —— 表现就是
+// 「点着点着所有按钮都没反应,重新打开浏览器一直转圈」。
+// 以前 /api/ipc 完全没超时,而 handler 里不少路径是在 await 网络(取页面/取图/解析),
+// 站点限速时一挂就是几分钟。这里兜一层:超时就回 504 把连接放掉。
+// ⚠ 超时只是「不再等」,后台任务(下载/扫描)自己继续跑,进度照旧走 SSE。
+//   长任务通道给 30 分钟,普通通道 2 分钟 —— 短通道挂 2 分钟一定是出问题了,
+//   早点把连接还回连接池,比让整个界面陪葬好。
+// 默认 2 分钟。排障时可用 EMM_IPC_TIMEOUT_MS 临时调小(例如 5000)来定位是哪个通道卡住。
+const IPC_TIMEOUT_DEFAULT_MS = Math.max(1000, Number(process.env.EMM_IPC_TIMEOUT_MS) || 2 * 60 * 1000)
+const IPC_TIMEOUT_LONG_MS = 30 * 60 * 1000
+const IPC_LONG_CHANNELS = new Set([
+  'load-book-list', 'import-sqlite', 'move-downloads', 'move-downloads-one',
+  'move-local-book', 'delete-local-book', 'rename-local-book', 'regenerate-cover',
+  'ai-colorize-image', 'ai-translate-text', 'extract-image-text', 'ai-save-text',
+  'eh-debug-download', 'eh-debug-links', 'wnacg-download', 'eh-download-gallery',
+])
+const ipcTimeoutOf = (channel) => (IPC_LONG_CHANNELS.has(channel) ? IPC_TIMEOUT_LONG_MS : IPC_TIMEOUT_DEFAULT_MS)
+const IPC_TIMED_OUT = Symbol('ipc-timeout')
+
 app.post('/api/ipc/:channel', async (req, res) => {
   const channel = req.params.channel
   const args = Array.isArray(req.body?.args) ? req.body.args : []
@@ -581,28 +638,50 @@ app.post('/api/ipc/:channel', async (req, res) => {
       }
     }
   }
-  // 用「该账户自己的设置」处理这次请求:多账户同时在线也互不干扰
-  return withAccount(profileNameOf(session), async () => {
-  try {
-    const handler = ipcMain._handlers.get(channel)
-    if (handler) {
-      const result = await handler(fakeEvent, ...args)
-      // 普通账户读取设置时抹掉敏感信息(cookie / API 密钥 / 代理)
-      const finalResult = (auth.isEnabled() && sessionOf(req)?.role === 'viewer' && channel === 'load-setting')
-        ? sanitizeSettingForViewer(result)
-        : result
-      return res.json({ ok: true, result: finalResult === undefined ? null : finalResult })
-    }
-    const onHandler = ipcMain._onHandlers.get(channel)
-    if (onHandler) {
-      onHandler(fakeEvent, ...args)
-      return res.json({ ok: true, result: fakeEvent.returnValue === undefined ? null : fakeEvent.returnValue })
-    }
-    res.status(404).json({ ok: false, error: `未知的 IPC 通道: ${channel}` })
-  } catch (e) {
-    res.status(500).json({ ok: false, error: String(e?.message || e) })
-  }
+  // 用「该账户自己的设置」处理这次请求:多账户同时在线也互不干扰。
+  // 外面套一层超时:到点就回 504 释放连接,不让一条永不返回的 handler 把浏览器连接池吃干净。
+  const timeoutMs = ipcTimeoutOf(channel)
+  let timer = null
+  const timeoutPromise = new Promise((resolve) => {
+    timer = setTimeout(() => resolve(IPC_TIMED_OUT), timeoutMs)
+    if (timer.unref) timer.unref()
   })
+  const work = withAccount(profileNameOf(session), async () => {
+    try {
+      const handler = ipcMain._handlers.get(channel)
+      if (handler) {
+        const result = await handler(fakeEvent, ...args)
+        // 普通账户读取设置时抹掉敏感信息(cookie / API 密钥 / 代理)
+        const finalResult = (auth.isEnabled() && sessionOf(req)?.role === 'viewer' && channel === 'load-setting')
+          ? sanitizeSettingForViewer(result)
+          : result
+        return { status: 200, body: { ok: true, result: finalResult === undefined ? null : finalResult } }
+      }
+      const onHandler = ipcMain._onHandlers.get(channel)
+      if (onHandler) {
+        onHandler(fakeEvent, ...args)
+        return { status: 200, body: { ok: true, result: fakeEvent.returnValue === undefined ? null : fakeEvent.returnValue } }
+      }
+      return { status: 404, body: { ok: false, error: `未知的 IPC 通道: ${channel}` } }
+    } catch (e) {
+      return { status: 500, body: { ok: false, error: String(e?.message || e) } }
+    }
+  })
+  let out
+  try {
+    out = await Promise.race([work, timeoutPromise])
+  } catch (e) {
+    out = { status: 500, body: { ok: false, error: String(e?.message || e) } }
+  } finally {
+    if (timer) clearTimeout(timer)
+  }
+  // 客户端已经走了(刷新/关页面):没必要再写回包,更不能往已销毁的响应上写
+  if (res.writableEnded || res.destroyed) return
+  if (out === IPC_TIMED_OUT) {
+    console.warn(`[ipc] ${channel} 超过 ${Math.round(timeoutMs / 1000)}s 未返回,已释放连接(后台任务继续跑)`)
+    return res.status(504).json({ ok: false, error: '请求超时:服务器仍在后台处理,稍后刷新即可;若反复出现请查看日志' })
+  }
+  return res.status(out.status).json(out.body)
 })
 
 // ---------- 文件服务(封面 / 阅读图片) ----------

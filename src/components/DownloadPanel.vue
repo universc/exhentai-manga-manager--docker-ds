@@ -19,11 +19,21 @@
       </template>
       <template v-else>
         <el-button size="small" text @click="$emit('back')">← {{ $t('m.back') }}</el-button>
-        <span class="download-panel-title" :title="previewTask.title">{{ previewTask.title }}</span>
+        <span class="download-panel-title is-preview" :title="previewTask.title">{{ previewTask.title }}</span>
         <span class="download-panel-progress">
           {{ $t('m.downloadStatusDone') }} {{ doneCount }}/{{ totalCount }}
           <template v-if="previewTask.failed"> · ✗{{ previewTask.failed }}</template>
         </span>
+        <!-- 整本重新下载:组件抽取时这个方法(App.vue: confirmRestartDownload)没有入口,
+             用户只能右键单页重下,而且看不出整本还能重来 —— 这里补上 -->
+        <el-button
+          class="download-panel-redownload"
+          size="small"
+          text
+          :icon="Refresh"
+          :title="$t('m.previewRedownloadAll')"
+          @click="$emit('restart-book')"
+        ></el-button>
       </template>
     </div>
     <!-- 任务列表:整体是列表模式(一行一条:左封面 + 右信息) -->
@@ -195,6 +205,10 @@
           <span class="download-preview-page">{{ pv.index + 1 }}</span>
           <span class="download-preview-state">{{ pv.stateText }}</span>
         </div>
+        <!-- 正在「重新下载」的格子:哪怕原来已经有图,也盖一层转圈,让用户知道这一页在动 -->
+        <div v-if="pv.busy" class="download-preview-busy">
+          <el-icon class="is-loading" :size="18"><Loading /></el-icon>
+        </div>
       </div>
       <EmptyState v-if="previewTask && !previewTask.dir" class="download-empty" :title="$t('m.downloadPreviewNoDir')" />
       <EmptyState v-else-if="!previewViews.length" class="download-empty" :title="$t('m.downloadPreviewEmpty')" />
@@ -243,6 +257,8 @@ const emit = defineEmits([
   'preview-context', 'preview-page', 'preview-img-error', 'retry-img',
   // 下载目录缺失时的「去设置」入口(C2):由 App.vue 接住并打开设置里的下载目录
   'open-setting',
+  // 预览头部「整本重新下载」:由 App.vue 的 confirmRestartDownload 接住(会先弹确认)
+  'restart-book',
 ])
 
 // 绅士漫画记录:逐页图下载有目录,点封面可预览已下好的页;

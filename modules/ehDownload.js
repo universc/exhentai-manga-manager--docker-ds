@@ -345,6 +345,69 @@ const fetchThumbnailsPage = async (galleryUrl, pageIndex, { proxy, cookie, gate,
   return info
 }
 
+// 单页重下用的「按页号取图片页 href」—— 只碰**这一页所在的那个缩略图分页**。
+//
+// 为什么不能再走 listGalleryPageLinks:
+//   那是「整本下载」用的收链接入口,limit 5000 / maxPages 200,一本 584 页的画廊要
+//   并发翻 30 个分页,每个分页还要重试 5 次 × 20s。站点限速/代理抽风时,一次点击就能
+//   把请求挂上好几分钟;浏览器同源只有 6 条连接,点几次「重新下载」就把连接池占满,
+//   整个界面连图片和 SSE 都发不出去 —— 用户看到的正是「点着点着全都没反应,刷新一直转圈」。
+//
+// JHenTai 的口径(processImage 的 ④):页号 N 落在 floor(N / 每页缩略图数) 那个分页上,
+// 只取那一页,用 "Showing a - b of c images" 里的 from 算出格内偏移。
+// 正常情况最多 2 个请求(第 0 页拿每页条数;非第 0 页再取目标分页),与小节内容无关。
+//
+// 返回 { href, total, perPage, pageIndex, from };href 为空表示页号越界。
+const resolvePageHrefByIndex = async (galleryUrl, index, { proxy, cookie, gate, maxAttempts = 3 } = {}) => {
+  if (!galleryUrl) throw new Error('noUrl')
+  const idx = Math.max(0, Number(index) | 0)
+  let first = null
+  let lastErr = null
+  for (let attempt = 0; attempt < Math.max(1, maxAttempts); attempt++) {
+    try {
+      first = await fetchThumbnailsPage(galleryUrl, 0, { proxy, cookie, gate, fresh: attempt > 0 })
+      break
+    } catch (e) {
+      lastErr = e
+      // 站点级封禁/限速:重试也没用,交给调用方按 waiting 语义处理
+      if (e && e.siteError) throw e
+      await sleep(Math.min(4000, 500 * Math.pow(2, attempt)))
+    }
+  }
+  if (!first) throw (lastErr || new Error('noThumbs'))
+  const perPage = Math.max(1, (first.thumbnails || []).length)
+  const pageIndex = Math.floor(idx / perPage)
+  // 页号超过 EH 自己声明的总页数:直接返回空 href(调用方回 noPage),
+  // 不去请求一个不存在的分页 —— 那一页只会回「无缩略格」,错误里还带着整段 HTML。
+  const declared = Number(first.count) || 0
+  if (declared > 0 && idx >= declared) {
+    return { href: '', total: declared, perPage, pageIndex, from: Math.max(0, Number(first.from) || 0) }
+  }
+  let info = first
+  if (pageIndex > 0) {
+    let got = null
+    for (let attempt = 0; attempt < Math.max(1, maxAttempts); attempt++) {
+      try {
+        got = await fetchThumbnailsPage(galleryUrl, pageIndex, { proxy, cookie, gate, fresh: attempt > 0 })
+        break
+      } catch (e) {
+        lastErr = e
+        if (e && e.siteError) throw e
+        await sleep(Math.min(4000, 500 * Math.pow(2, attempt)))
+      }
+    }
+    if (!got) throw (lastErr || new Error('noThumbs'))
+    info = got
+  }
+  const from = Math.max(0, Number(info.from) || 0)
+  const off = idx - from
+  const thumbs = info.thumbnails || []
+  // 偏移越界说明「这一页不在这一批里」(分页条解析异常):退回按 perPage 直接算一次,
+  // 仍取不到才认为越界 —— 不能静默返回空,否则界面又是一个「点了没反应」。
+  const href = (off >= 0 && off < thumbs.length) ? thumbs[off] : ''
+  return { href, total: Number(info.count) || 0, perPage, pageIndex, from }
+}
+
 // 整本下载。state: { stopped:false } 由外面持有,暂停时置 stopped = true。
 // onProgress(update) 会被频繁调用(每张图一次),调用方负责节流/合并。
 const runGalleryDownload = async ({
@@ -684,6 +747,8 @@ module.exports = {
   sanitizeName, extOf, resolveImagePage, downloadFile, runGalleryDownload, downloadOnePage,
   // 缩略图分页解析(照 JHenTai detailPage2RangeAndThumbnails):单页重下 / 诊断也要同一套口径
   parseThumbnailsPage, fetchThumbnailsPage,
+  // 单页重下:按页号只取「该页所在的那个缩略图分页」,不再收全本链接
+  resolvePageHrefByIndex,
   // 滑动窗口请求节流:紳士漫畫下载(index.js 的 wnacg-download)复用同一套算法,
   // 免得两处限速行为不一致。
   createRequestTicker,

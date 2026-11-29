@@ -583,6 +583,15 @@
     flex: none;
     margin-left: auto;
 }
+/* 预览态:标题可收缩(长标题省略),右边的「整本重新下载」固定在最右 */
+.download-panel .download-panel-header .download-panel-title.is-preview {
+    flex: 1 1 auto;
+    min-width: 0;
+}
+.download-panel .download-panel-header .download-panel-redownload {
+    flex: none;
+    margin-left: auto;
+}
 .download-panel .download-panel-header .download-panel-progress {
     flex: none;
     font-size: 12px;
@@ -624,6 +633,18 @@
     object-fit: cover;
     display: block;
     cursor: pointer;
+}
+/* 单页重下进行中:盖一层半透明遮罩 + 转圈(图片已经存在时也要看得见) */
+.download-panel .download-preview-busy {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: rgba(0, 0, 0, .32);
+    color: #fff;
+    pointer-events: none;
+    z-index: 2;
 }
 .download-panel .download-preview-blank {
     position: absolute;

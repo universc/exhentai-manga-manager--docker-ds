@@ -7232,36 +7232,133 @@ const autoRetryTick = () => {
 }
 setInterval(autoRetryTick, 30000)
 
-// 单页重新下载:只重下这一页(不动其它页)。index 是 0 基页码。
+// ---------- 单页重新下载(预览页右键)----------
+// ★2026-11-29 重做。旧实现是「同步 await 一整轮 listGalleryPageLinks」:
+//   limit 5000 / maxPages 200 —— 一本 584 页的画廊要并发翻 30 个分页,每个分页重试 5 次 × 20s,
+//   站点限速/代理抽风时一次点击就能挂好几分钟。前端那条 fetch 一直不结束,浏览器**同源只有 6 条连接**,
+//   点几次「重新下载」就把连接池占满 —— 图片、SSE 推送、其它按钮全部发不出去。
+//   用户报的「多次操作后点击无效 / 浏览器重新打开一直转圈」就是这么来的。
+// 现在:
+//   ① 只解析「这一页所在的那个缩略图分页」(resolvePageHrefByIndex),请求数与整本页数无关;
+//   ② 立刻回包 {ok:true, queued:true},前端马上能显示「正在重下第 N 页」,不再占着连接;
+//   ③ 同一任务同一页只跑一个,连点不会叠加成 6 个并发;
+//   ④ 结果走 SSE(eh-download-page-result),并把记录按磁盘重数后推一次进度,
+//     任务记录上的 ✗ / 进度跟着变 —— 不再是「点完两边都没反应」。
+const pageRedownloadJobs = new Map() // `${id}:${index}` -> Promise
+
+// 把某个页号名下的旧文件清掉(只清同号、不同扩展名的):换了扩展名时不能让目录里留两页。
+const removeSiblingPageFiles = (dir, idx, keepName) => {
+  try {
+    const want = idx + 1
+    for (const f of fs.readdirSync(dir)) {
+      if (f === keepName) continue
+      const m = /^(\d+)\.[a-z0-9]+$/i.exec(f)
+      if (!m || Number(m[1]) !== want) continue
+      try { fs.unlinkSync(path.join(dir, f)) } catch (e) { /* 删不掉就留着,不影响新文件 */ }
+    }
+  } catch (e) { /* 目录读不了:交给上层报错 */ }
+}
+
+const runSinglePageRedownload = async (rec, idx) => {
+  const found = await ehDownload.resolvePageHrefByIndex(rec.url, idx, {
+    proxy: setting.proxy, cookie: ehCookieHeader(), gate: ehGlobalRequestGuard, maxAttempts: 2
+  })
+  if (!found || !found.href) throw new Error('noPage')
+  const info = await ehDownload.resolveImagePage(found.href, { proxy: setting.proxy, cookie: ehCookieHeader() })
+  // 原图任务下原图;拿不到原图链接才用普通图(与整本下载的口径一致)
+  const target = rec.original ? (info.originalUrl || info.url) : info.url
+  if (!target) throw new Error('noImageUrl')
+  // 与整本下载同一套位数规则(至少 4 位,且优先沿用目录里已有文件的位数),
+  // 否则「单页重下」会存成另一个文件名 —— 整本续传永远认为这一页没下好。
+  const total = Math.max(Number(rec.total) || 0, Number(rec.pageCount) || 0, Number(found.total) || 0, idx + 1)
+  const pad = ehDownload.indexPad(rec.dir, total)
+  const name = String(idx + 1).padStart(pad, '0') + '.' + ehDownload.extOf(target)
+  const file = path.join(rec.dir, name)
+  const bytes = await ehDownload.downloadFile(target, file, {
+    proxy: setting.proxy, cookie: ehCookieHeader(), referer: found.href,
+    // 单页总预算:死节点「连上但一个字节不给」时不要无限等
+    deadline: Date.now() + 90000
+  })
+  // 换扩展名(旧 .jpg → 新 .webp)时把同号的旧文件清掉
+  removeSiblingPageFiles(rec.dir, idx, name)
+  return { path: file, bytes: bytes | 0, total }
+}
+
+// 单页重下之后按磁盘重数页数(和整本收尾的「落地对账」同一把尺子),
+// 只动 done / failed / missing,不把正在跑的任务状态改成 done。
+const syncDownloadRecordPages = (rec, pageOk, errText) => {
+  if (!rec || !rec.dir) return
+  let onDisk = 0
+  try { onDisk = countDownloadPages(rec.dir) } catch (e) { return }
+  rec.done = onDisk
+  const total = Math.max(Number(rec.total) || 0, Number(rec.pageCount) || 0, onDisk)
+  if (total) {
+    rec.total = total
+    rec.missing = Math.max(0, total - onDisk)
+  }
+  const prevFailed = Number(rec.failed) || 0
+  // 重下成功 = 这一页从「缺」变成「有」,失败数跟着-1;失败则+1,别让 ✗ 永远停在旧值
+  rec.failed = pageOk ? Math.max(0, prevFailed - 1) : Math.min(total || prevFailed + 1, prevFailed + 1)
+  // 失败数不能超过「磁盘上真实缺的页数」:否则界面上 ✗ 比「还缺 N 页」还大,自相矛盾
+  if (total) rec.failed = Math.min(rec.failed, rec.missing | 0)
+  if (!pageOk && errText) {
+    rec.lastError = String(errText)
+    // 只在没有更具体原因时补位:真实原因永远优先(与 downloadHintText 的口径一致)
+    if (!rec.error) rec.error = rec.lastError
+  }
+  if (rec.status === 'done' && ((rec.missing | 0) > 0 || rec.failed > 0)) rec.status = 'failed'
+  if (rec.status === 'failed' && (rec.missing | 0) === 0 && rec.failed === 0) rec.status = 'done'
+}
+
 ipcMain.handle('eh-download-page-by-index', async (event, arg) => {
   const { id, index } = arg || {}
   const rec = downloadTasks.get(id)
   if (!rec) return { ok: false, error: 'notFound' }
   if (!rec.dir) return { ok: false, error: 'noDir' }
-  const idx = Math.max(0, Number(index) | 0)
-  try {
-    const links = await ehLogin.listGalleryPageLinks(rec.url, {
-      proxy: setting.proxy, cookie: ehCookieHeader(), limit: 5000, maxPages: 200,
-      gate: ehGlobalRequestGuard
-    })
-    const pageUrl = links[idx]
-    if (!pageUrl) return { ok: false, error: 'noPage' }
-    const info = await ehDownload.resolveImagePage(pageUrl, { proxy: setting.proxy, cookie: ehCookieHeader() })
-    // 原图任务下原图;拿不到原图链接才用普通图(与整本下载的口径一致)
-    const target = rec.original ? (info.originalUrl || info.url) : info.url
-    if (!target) return { ok: false, error: 'noImageUrl' }
-    // 与整本下载同一套位数规则(至少 4 位,且优先沿用目录里已有文件的位数),
-    // 否则「单页重下」会存成另一个文件名 —— 整本续传永远认为这一页没下好。
-    const pad = ehDownload.indexPad(rec.dir, links.length)
-    const name = String(idx + 1).padStart(pad, '0')
-    const file = path.join(rec.dir, name + '.' + ehDownload.extOf(target))
-    const bytes = await ehDownload.downloadFile(target, file, {
-      proxy: setting.proxy, cookie: ehCookieHeader(), referer: pageUrl
-    })
-    return { ok: true, path: file, bytes: bytes | 0 }
-  } catch (e) {
-    return { ok: false, error: String((e && e.message) || e) }
+  // 已移到本地库的记录:rec.dir 指向库里的书,单页重下会往书里写文件
+  if (rec.movedTo) return { ok: false, error: 'alreadyMoved' }
+  // 整本还在下:worker 正在写同一批序号文件,此时单页重下会和它抢同一个文件名。
+  // 与其写坏,不如明确告诉用户「先暂停」(errBusy:正在处理中)。
+  if (rec.running) return { ok: false, error: 'downloading' }
+  // 只读账户:记录必须落在下载目录内(与 eh-download-action 的闸门同一口径)
+  if (isRestrictedCaller(event)) {
+    const downloadBase = resolveDownloadRoot(String(setting.downloadPath || '').trim()).dir
+    const recBase = resolveDownloadRoot(String(rec.saveDir || '').trim()).dir
+    if (!downloadBase || !recBase || !isUnder(recBase, downloadBase)) return { ok: false, error: 'outsideDownloadPath' }
+    if (!isUnder(rec.dir, downloadBase)) return { ok: false, error: 'outsideDownloadPath' }
   }
+  const idx = Math.max(0, Number(index) | 0)
+  const key = String(id) + ':' + idx
+  if (pageRedownloadJobs.has(key)) return { ok: true, queued: true, deduped: true }
+  const job = (async () => {
+    let result = null
+    try {
+      const r = await runSinglePageRedownload(rec, idx)
+      result = { ok: true, id, index: idx, path: r.path, bytes: r.bytes }
+    } catch (e) {
+      const siteError = (e && e.siteError) ? String(e.siteError) : ''
+      // 错误文案会直接进界面/记录:把 HTML 片段剥掉并截断,别让用户看到一坨标签
+      const raw = siteError || String((e && e.message) || e)
+      const clean = raw.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 120)
+      result = {
+        ok: false, id, index: idx,
+        error: clean || 'failed'
+      }
+    }
+    // 记录可能已经在下载过程中被删掉/被同名新任务顶掉(与 runDownloadJob 的收尾同一个判据)
+    if (downloadTasks.get(rec.id) === rec) {
+      syncDownloadRecordPages(rec, !!result.ok, result.ok ? '' : result.error)
+      persistDownloads()
+      emitToRenderer('eh-download-progress', publicDownload(rec))
+    }
+    emitToRenderer('eh-download-page-result', result)
+    return result
+  })()
+  pageRedownloadJobs.set(key, job)
+  job.catch(() => {}).then(() => {
+    if (pageRedownloadJobs.get(key) === job) pageRedownloadJobs.delete(key)
+  })
+  return { ok: true, queued: true }
 })
 
 // 把下载好的漫画移动到本地库文件夹(或任意文件夹)。

@@ -73,8 +73,18 @@ if (typeof window !== 'undefined' && !window.ipcRenderer) {
   // 账户状态在文件末尾单独注入 —— 见「桌面版(Win)账户状态注入」。
 
   // ---------- SSE 事件分发 ----------
+  // 断线重连后必须补一次状态:断线期间的事件是补不回来的,任务记录会一直停在旧进度
+  // (用户说的「通知堵住了,之后再也不更新」就是这个)。
   const listeners = new Map()
+  let sseEverConnected = false
   const sse = new EventSource('/api/events')
+  sse.onopen = () => {
+    if (sseEverConnected) window.dispatchEvent(new Event('emm-sse-resync'))
+    sseEverConnected = true
+  }
+  sse.onerror = () => {
+    // EventSource 会按服务端的 retry:3000 自动重连,这里不主动关;重连成功在 onopen 里补状态
+  }
   sse.onmessage = (e) => {
     let data
     try { data = JSON.parse(e.data) } catch { return }
@@ -192,22 +202,86 @@ if (typeof window !== 'undefined' && !window.ipcRenderer) {
   })
 
   // ---------- invoke ----------
+  // 请求调度:超时 / 去重 / 慢通道限流
+  // 浏览器对同一个源只有 6 条并发连接(HTTP/1.1)。以前这里每条 invoke 都是裸 fetch:
+  //   · 没有超时 —— 服务端 handler 一挂几分钟,这条连接就一直被占着;
+  //   · 没有去重 —— 同一个「重新下载」连点 6 下就是 6 条请求;
+  //   · 慢操作不限流 —— 下载/扫描/移动一起发,界面自己的请求只能排队。
+  // 6 条占满之后,连 SSE 推送和封面图都发不出去 —— 用户看到的正是
+  // 「点着点着全都没反应,重新打开浏览器一直转圈」。
+  // 现在:每个请求到点一定 abort(把连接还回池子);完全相同的请求合并成一条;
+  //       慢通道最多同时 2 条,永远给界面留至少 4 条连接。
+  const IPC_TIMEOUT_MS = 120 * 1000
+  const IPC_TIMEOUT_LONG_MS = 30 * 60 * 1000
+  const SLOW_CHANNELS = new Set([
+    'load-book-list', 'import-sqlite', 'move-downloads', 'move-local-book',
+    'delete-local-book', 'rename-local-book', 'regenerate-cover',
+    'ai-colorize-image', 'ai-translate-text', 'extract-image-text', 'ai-save-text',
+    'eh-debug-download', 'eh-debug-links',
+  ])
+  const SLOW_MAX_CONCURRENT = 2
+  let slowRunning = 0
+  const slowWaiters = []
+  const acquireSlowSlot = () => new Promise((resolve) => {
+    if (slowRunning < SLOW_MAX_CONCURRENT) { slowRunning += 1; return resolve() }
+    slowWaiters.push(resolve)
+  })
+  const releaseSlowSlot = () => {
+    const next = slowWaiters.shift()
+    if (next) next()
+    else slowRunning = Math.max(0, slowRunning - 1)
+  }
+  const inflightRequests = new Map()
+
+  const postIpc = async (channel, args) => {
+    const slow = SLOW_CHANNELS.has(channel)
+    if (slow) await acquireSlowSlot()
+    const timeoutMs = slow ? IPC_TIMEOUT_LONG_MS : IPC_TIMEOUT_MS
+    const controller = new AbortController()
+    // 定时器到点就 abort:即使服务端永远不回包,连接也会被立刻释放
+    const timer = setTimeout(() => controller.abort(), timeoutMs)
+    try {
+      const res = await fetch(`/api/ipc/${encodeURIComponent(channel)}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ args }),
+        signal: controller.signal
+      })
+      const data = await res.json().catch(() => null)
+      if (res.status === 401) {
+        window.dispatchEvent(new Event('emm-auth-required'))
+        throw new Error(data?.error || '未登录')
+      }
+      if (!res.ok || !data || data.ok !== true) {
+        throw new Error(data?.error || `IPC ${channel} 调用失败`)
+      }
+      return data.result
+    } catch (e) {
+      if (e && (e.name === 'AbortError' || /aborted/i.test(String(e.message || '')))) {
+        // 带上 timeout 字样:界面层的 ipcErrorText 会把它翻成「请求超时」
+        throw new Error('timeout: 请求超时(' + Math.round(timeoutMs / 1000) + 's),已释放连接')
+      }
+      throw e
+    } finally {
+      clearTimeout(timer)
+      if (slow) releaseSlowSlot()
+    }
+  }
+
   const ipcInvoke = async (channel, ...args) => {
-    const res = await fetch(`/api/ipc/${encodeURIComponent(channel)}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ args })
-    })
-    const data = await res.json().catch(() => null)
-    if (res.status === 401) {
-      // 会话失效/未登录:通知界面弹出登录框
-      window.dispatchEvent(new Event('emm-auth-required'))
-      throw new Error(data?.error || '未登录')
-    }
-    if (!res.ok || !data || data.ok !== true) {
-      throw new Error(data?.error || `IPC ${channel} 调用失败`)
-    }
-    return rewriteResponse(data.result)
+    // 完全相同(channel + 参数)的请求正在飞:直接复用同一条,不再另开连接。
+    // 参数过大(例如整份 bookList)时不参与去重,避免序列化本身拖慢界面。
+    let key = ''
+    try {
+      const body = JSON.stringify(args)
+      if (body.length <= 200 * 1024) key = channel + '|' + body
+    } catch (e) { key = '' }
+    if (key && inflightRequests.has(key)) return inflightRequests.get(key)
+    const p = postIpc(channel, args)
+      .then((result) => rewriteResponse(result))
+      .finally(() => { if (key) inflightRequests.delete(key) })
+    if (key) inflightRequests.set(key, p)
+    return p
   }
 
   const invoke = async (channel, ...args) => {
