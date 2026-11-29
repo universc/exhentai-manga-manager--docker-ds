@@ -624,24 +624,41 @@ const detailRangeOf = (body) => {
   return { from: n(m[1]), to: n(m[2]), count: n(m[3]) }
 }
 
-// 缩略图分页总数(照 JHenTai _detailPageDocument2ThumbnailsPageCount:分页条倒数第二个格子的数字)
+// 缩略图分页总数(照 JHenTai _detailPageDocument2ThumbnailsPageCount:分页条最后一个页号)
+//
+// ★★ 这里原来是「按 class=ptds 抓 td,再取倒数几个格子里的数字」,实战里全错:
+//   ① 那个正则 <td[^>]*class="[^"]*ptds?[^"]*"[^>]*>[\s\S]*?</td> 只会命中 ptdd(「<」)
+//      和第一个 ptds(「1」)—— 分页条里后面那些**没有 class 的 td**(2、3、4…7)一个都匹配不到;
+//   ② 于是循环拿到的是「1」,直接 return 1 → pages=1 → 只翻第 0 页 → **只收到 20 条链接**。
+//   表现就是每本都停在 20 页:122 页的画廊也只下前 20 页,然后被判成「已完成」。
+//
+//   现在改成:直接从分页条(以及整页)里所有 ?p=N 取最大 N,页数 = N+1。
+//   这比数格子稳 —— 分页条会截断显示(1 2 3 4 5 6 7 >),但 ?p= 链接本身覆盖到最后一页。
 const detailPageCountOf = (body) => {
   const s = String(body || '')
-  const tds = s.match(/<td[^>]*class="[^"]*ptds?[^"]*"[^>]*>[\s\S]*?<\/td>/gi)
-  if (tds && tds.length) {
-    for (let i = tds.length - 1; i >= Math.max(0, tds.length - 4); i--) {
-      const t = /<a[^>]*>([\s\S]*?)<\/a>/i.exec(tds[i])
-      if (!t) continue
-      const v = Number(String(t[1]).replace(/<[^>]+>/g, '').replace(/[^\d]/g, ''))
-      if (Number.isFinite(v) && v > 0) return v
+  // 优先只看分页条那一段,避免页面别处的 ?p= 参数干扰
+  const pager = (() => {
+    const i = s.indexOf('class="ptt"')
+    if (i < 0) return s
+    const j = s.indexOf('</table>', i)
+    return j > i ? s.slice(i, j) : s.slice(i, i + 4000)
+  })()
+  const maxP = (seg) => {
+    let max = 0
+    const re = /[?&]p=(\d+)/g
+    let m
+    while ((m = re.exec(seg))) {
+      const v = Number(m[1])
+      if (Number.isFinite(v) && v > max) max = v
     }
+    return max
   }
-  // 兜底:从所有 ?p=N 链接里取最大 N + 1
-  let max = 0
-  const re = /[?&]p=(\d+)/g
-  let m
-  while ((m = re.exec(s))) max = Math.max(max, Number(m[1]) || 0)
-  return max + 1
+  // ?p 是**0 基**的:?p=6 表示第 7 页 → 总页数 = 6+1
+  let max = maxP(pager)
+  if (!max) max = maxP(s)      // 分页条没抓到就退回整页
+  if (max > 0) return max + 1
+  // 一条 ?p= 都没有 = 只有一页
+  return 1
 }
 
 // 详情页的页链接:优先按 #gdt 的缩略格取(照 JHenTai),取不到再退回全局正则。
