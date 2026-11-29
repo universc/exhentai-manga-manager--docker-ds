@@ -17,6 +17,9 @@ const { request, pageCacheDelete } = require('./ehLogin.js')
 
 const DEFAULT_CONCURRENCY = 4
 const IMAGE_TIMEOUT = 60000
+// 单页下载的总时长上限:死节点会「连上但零字节」,socket 不报错也不结束。
+// 没有这个上限,一页能把一个 worker 拖到几分钟,整本看起来像卡死。
+const PAGE_TOTAL_BUDGET_MS = 90000
 
 const sleep = (ms) => new Promise(r => setTimeout(r, ms))
 
@@ -213,7 +216,7 @@ const isImageBuffer = (buffer, contentType) => {
     || b.toString('ascii', 0, 4) === 'RIFF' // WEBP
     || (b[0] === 0x42 && b[1] === 0x4D) // BMP
 }
-const downloadFile = async (url, filePath, { proxy, cookie, referer } = {}) => {
+const downloadFile = async (url, filePath, { proxy, cookie, referer, deadline = 0 } = {}) => {
   // ⚠ 以前只认 status === 200:H@H / CDN 一跳转(302)就直接抛 "http 302" ——
   //   整本下载里表现为「这一页永远失败」,封面链路上表现为「封面空白」。
   //   request() 已经会跟随 301/302/303/307/308(最多 5 跳),这里再兜一层:
@@ -221,7 +224,10 @@ const downloadFile = async (url, filePath, { proxy, cookie, referer } = {}) => {
   let target = String(url || '')
   let res = null
   for (let hop = 0; hop < 3; hop += 1) {
-    res = await request(target, { proxy, cookie, referer, raw: true, timeout: IMAGE_TIMEOUT })
+    // 调用方给了总预算就按剩余时间收窄单次超时,别让每一跳都把 60s 走满
+    const remain = deadline ? Math.max(1000, deadline - Date.now()) : IMAGE_TIMEOUT
+    if (deadline && Date.now() >= deadline) throw new Error('timeout(总时长用尽)')
+    res = await request(target, { proxy, cookie, referer, raw: true, timeout: Math.min(IMAGE_TIMEOUT, remain) })
     const status = res && res.status
     const location = res && res.headers && res.headers.location
     if (status >= 200 && status < 300) break
@@ -281,9 +287,32 @@ const parseThumbnailsPage = (body) => {
   const gdt = /<div[^>]*id="gdt"([\s\S]*?)(?=<div[^>]*id="(?!gdt)|<\/body)/i.exec(s)
   const region = gdt ? gdt[1] : s
   const thumbnails = []
+  // ① 常规缩略格:/s/<10位hash>/<gid>-<n>
   const re = /href="(https?:\/\/[^"]*\/s\/[0-9a-f]{10}\/\d+-\d+)"/gi
+  // ② MPV(多页查看器)模式:/mpv/<gid>/<token>/#pageN
+  //    照 JHenTai GalleryThumbnail.replacedMPVHref 换算成 /s/<hash>/<gid>-<n>。
+  //    ⚠ 以前只认 ①,用户开了 MPV 的账号拿到的是 ②,整批缩略格会被判成「没有缩略图」
+  //      → 直接抛 noThumbs,整本下不了。
+  const reMpv = /href="(https?:\/\/[^"]*\/mpv\/(\d+)\/([^"#\/]+)\/?(?:#page(\d+))?)"/gi
   let t
   while ((t = re.exec(region))) thumbnails.push(t[1])
+  if (!thumbnails.length) {
+    const mpv = []
+    let m2
+    while ((m2 = reMpv.exec(region))) {
+      const pageNo = m2[4] ? Number(m2[4]) : (mpv.length + 1)
+      mpv.push({ href: m2[1], gid: m2[2], pageNo })
+    }
+    // MPV 的 hash 在缩略格的 data 属性里拿不到时退回原 href:
+    // 真要下载还得有 originImageHash,拿不到就保持原样由调用方报错。
+    for (const it of mpv) {
+      const hashM = /data-origin-hash="([0-9a-f]{10,})"/i.exec(region.slice(Math.max(0, region.indexOf(it.href)), region.indexOf(it.href) + 300))
+      if (hashM) {
+        const u = new URL(it.href)
+        thumbnails.push(u.origin + '/s/' + hashM[1].slice(0, 10) + '/' + it.gid + '-' + it.pageNo)
+      }
+    }
+  }
   // 分页条最后一个页码(照 JHenTai:_detailPageDocument2ThumbnailsPageCount 取倒数第二个 td)
   const pager = /<table[^>]*class="ptt"[\s\S]*?<\/table>/i.exec(s)
   let pageCount = 0
@@ -432,14 +461,20 @@ const runGalleryDownload = async ({
   // imageUrls[serialNo]    = 已解析出的直链 { url, originalUrl, ext }
   const imageHrefs = new Array(total).fill(null)
   const imageUrls = new Array(total).fill(null)
-  // 已经请求过的缩略图分页 -> 解析结果(避免同一页反复请求)
-  const pageCache = new Map()
+  // ⚠ 两个 Map 必须分开(这里踩过坑):
+  //   pageInfo   = 分页号 -> 已解析的 { from,to,count,thumbnails }(同步数据)
+  //   pageFlight = 分页号 -> 正在飞的 Promise(并发合并)
+  //   第一版把两者塞进同一个 Map,set 的是 Promise、另一处 set 的是对象,
+  //   于是 await 拿到的可能是对象(跳过解析)也可能是 Promise —— 行为不确定,
+  //   实测表现为「个别页永远不下载、也不计入 failed」。
+  const pageInfo = new Map()
+  const pageFlight = new Map()
 
   // 把某一分页的缩略图 href 摊到「按页号」的数组上
   // ⚠ key 必须统一用 'p'+pageIndex:第一版这里 set 的是数字 key,ensureHref 查的是字符串 key,
   //   两边对不上 -> 第 0 页永远被判成「没取过」-> 每页都重新请求 + 死循环重试。
   const absorbPage = (info, pageIndex) => {
-    pageCache.set('p' + pageIndex, info)
+    pageInfo.set(pageIndex, info)
     for (let i = info.from; i <= info.to; i++) {
       const href = info.thumbnails[i - info.from]
       if (href) imageHrefs[i] = href
@@ -451,22 +486,26 @@ const runGalleryDownload = async ({
   const ensureHref = async (serialNo) => {
     if (imageHrefs[serialNo]) return imageHrefs[serialNo]
     const pageIndex = Math.floor(serialNo / thumbPerPage)
-    const key = 'p' + pageIndex
-    // 已有解析结果(上面 absorbPage 放进去的 / 之前请求过的)直接用
-    if (!pageCache.has(key)) {
-      // 并发合并:同一个分页只发一次请求
-      const pending = (async () => {
+    // ① 已经解析过这一分页:直接从缓存把 href 摊过来
+    const known = pageInfo.get(pageIndex)
+    if (known) {
+      absorbPage(known, pageIndex)
+      if (imageHrefs[serialNo]) return imageHrefs[serialNo]
+    }
+    // ② 没有就请求;同一个分页并发只发一次
+    let flight = pageFlight.get(pageIndex)
+    if (!flight) {
+      flight = (async () => {
         await tick()
         return fetchThumbnailsPage(galleryUrl, pageIndex, { proxy, cookie, gate })
       })()
-      pageCache.set(key, pending)
+      pageFlight.set(pageIndex, flight)
     }
-    const got = pageCache.get(key)
     let info = null
     try {
-      info = await got
+      info = await flight
     } catch (e) {
-      pageCache.delete(key)   // 失败不缓存,下次还能重试
+      pageFlight.delete(pageIndex)   // 失败不缓存,下次还能重试
       throw e
     }
     if (info && info.thumbnails) absorbPage(info, pageIndex)
@@ -514,9 +553,13 @@ const runGalleryDownload = async ({
         const target = original ? (info.originalUrl || info.url) : info.url
         if (!target) { lastError = new Error('noImageUrl'); info = null; continue }
         const full = path.join(dir, name + '.' + extOf(target))
-        const bytes = gate && gate.slot
-          ? await gate.slot(() => downloadFile(target, full, { proxy, cookie, referer: href }))
-          : await downloadFile(target, full, { proxy, cookie, referer: href })
+        // ★ 单页总时长上限(照 JHenTai 的 receiveTimeout 语义):
+        //   死节点会「连上了但一个字节都不给」,socket 一直不报错。
+        //   以前只靠 request 的 60s 单次超时,8 次重试 = 最坏 8 分钟**,worker 被一页拖死,
+        //   表现就是「整本停在第 N 页,既不动也不报错」。这里给整页一个硬上限。
+        const pageDeadline = Date.now() + PAGE_TOTAL_BUDGET_MS
+        const dl = () => downloadFile(target, full, { proxy, cookie, referer: href, deadline: pageDeadline })
+        const bytes = gate && gate.slot ? await gate.slot(dl) : await dl()
         havePage.add(index)
         update.done = havePage.size
         update.bytes += bytes
