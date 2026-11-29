@@ -13,7 +13,7 @@
 const fs = require('fs')
 const path = require('path')
 const { URL } = require('url')
-const { request, listGalleryPageLinks, pageCacheDelete } = require('./ehLogin.js')
+const { request, pageCacheDelete } = require('./ehLogin.js')
 
 const DEFAULT_CONCURRENCY = 4
 const IMAGE_TIMEOUT = 60000
@@ -244,25 +244,90 @@ const downloadFile = async (url, filePath, { proxy, cookie, referer } = {}) => {
   return res.buffer.length
 }
 
+// ============================================================================
+// 整本下载 —— 照搬 JHenTai 的「每页三阶段懒解析」模型
+//
+// 来源:lib/src/service/gallery_download/gallery_download_task_runner.dart
+//
+//   processImage(serialNo):
+//     ① 该页已下载           -> 跳过
+//     ② 已有图片直链         -> downloadImageTask
+//     ③ 已有图片页 href      -> parseImageUrlTask   (取直链)
+//     ④ 都没有               -> parseImageHrefTask  (取缩略图页里的 href)
+//
+// 为什么必须这样(旧实现的原罪):
+//   旧版先 listGalleryPageLinks() 一次性收全所有页链接再下载。收链接依赖详情页的分页条,
+//   而分页条解析一旦出错(实测:正则只匹配到 ptds 的「1」),pages=1 -> 只收 20 条链接
+//   -> 每本都只下前 20 页,却被判「已完成」。整本的正确性全押在一次分页解析上。
+//
+//   JHenTai 不押这个:页号 N 落在哪个缩略图分页 = N ~/ thumbnailsCountPerPage,
+//   只请求那**一页**详情页,用「Showing a - b of c images」里的 a/b 决定这批缩略图覆盖
+//   哪几页,并用 c 校正总数。哪一页缺就只重取它所在的那一页,一页解析坏掉不牵连整本。
+// ============================================================================
+
+// 解析一个缩略图分页:
+//   { from, to, count, thumbnails[href], currentPage, pageCount }
+// from/to 都是 **0 基**页号(照 JHenTai: parseInt(group1) - 1)
+const parseThumbnailsPage = (body) => {
+  const s = String(body || '')
+  const gp = /<p[^>]*class="gpc"[^>]*>([\s\S]*?)<\/p>/i.exec(s)
+  const desc = (gp ? gp[1] : '').replace(/<[^>]+>/g, ' ').replace(/,/g, ' ')
+  const m = /Showing\s+(\d+)\s*-\s*(\d+)\s*of\s+(\d+)\s+images/i.exec(desc)
+  if (!m) return null
+  const from = Math.max(0, Number(m[1]) - 1)
+  const to = Math.max(from, Number(m[2]) - 1)
+  const count = Number(m[3])
+  // 缩略图 href 只从 #gdt 里取(JHenTai: document.querySelector('#gdt'))
+  const gdt = /<div[^>]*id="gdt"([\s\S]*?)(?=<div[^>]*id="(?!gdt)|<\/body)/i.exec(s)
+  const region = gdt ? gdt[1] : s
+  const thumbnails = []
+  const re = /href="(https?:\/\/[^"]*\/s\/[0-9a-f]{10}\/\d+-\d+)"/gi
+  let t
+  while ((t = re.exec(region))) thumbnails.push(t[1])
+  // 分页条最后一个页码(照 JHenTai:_detailPageDocument2ThumbnailsPageCount 取倒数第二个 td)
+  const pager = /<table[^>]*class="ptt"[\s\S]*?<\/table>/i.exec(s)
+  let pageCount = 0
+  if (pager) {
+    const nums = []
+    const rn = /[?&]p=(\d+)/g
+    let n
+    while ((n = rn.exec(pager[0]))) nums.push(Number(n[1]))
+    pageCount = nums.length ? Math.max(...nums) + 1 : 1
+  }
+  return { from, to, count, thumbnails, pageCount }
+}
+
+// 每页三阶段里「取图片页 href」这一步:只请求这一批缩略图所在的那一个分页
+const fetchThumbnailsPage = async (galleryUrl, pageIndex, { proxy, cookie, gate, fresh = false } = {}) => {
+  const u = pageIndex <= 0
+    ? galleryUrl
+    : galleryUrl + (galleryUrl.includes('?') ? '&' : '?') + 'p=' + pageIndex
+  if (fresh) { try { pageCacheDelete(u, cookie) } catch (e) { /* 忽略 */ } }
+  if (gate && gate.acquire) await gate.acquire()
+  const doReq = () => request(u, { proxy, cookie, timeout: 20000, referer: galleryUrl })
+  const res = gate && gate.slot ? await gate.slot(doReq) : await doReq()
+  const info = parseThumbnailsPage(res && res.body)
+  if (!info || !info.thumbnails.length) {
+    const err = new Error('noThumbs: ' + String((res && res.body) || '').replace(/\s+/g, ' ').slice(0, 80))
+    const se = ehSiteErrorOf(res && res.body)
+    if (se && se.kind !== 'reparse') { err.siteError = se.kind; err.siteMessage = se.message }
+    throw err
+  }
+  return info
+}
+
 // 整本下载。state: { stopped:false } 由外面持有,暂停时置 stopped = true。
 // onProgress(update) 会被频繁调用(每张图一次),调用方负责节流/合并。
 const runGalleryDownload = async ({
   galleryUrl, title, saveDir, original = false, proxy, cookie,
   concurrency = DEFAULT_CONCURRENCY, speedLimit = 0, state = {}, onProgress = () => {},
   dir: fixedDir = '', pageCount: knownPageCount = 0, pageRate = 0, pageRateSec = 0,
-  // 请求频率限制(照 JHenTai 的 executor Rate(maximum, period)):
-  // 每 periodSec 秒最多放 maxPerPeriod 个「取页/下载」请求。0 = 不限。
-  maxPerPeriod = 0, periodSec = 1,
-  // 进程级闸门(照 JHenTai 的单一 executor):不传就退化成「每本各自限速」(旧行为)。
-  // gate.acquire() 管全局请求速率,gate.slot(fn) 管全局并发槽。
-  gate = null
+  maxPerPeriod = 0, periodSec = 1, gate = null
 } = {}) => {
   if (!galleryUrl) throw new Error('noUrl')
   if (!saveDir) throw new Error('noSaveDir')
   const limiter = createRateLimiter(speedLimit)
-  // 请求节流:JHenTai 默认 2 个/秒 —— 这是避免被 EH 限速最直接的一档
   const reqTick = createRequestTicker(maxPerPeriod, periodSec)
-  // 页数限速(每 pageRate 页至少间隔 pageRateSec 秒):0 = 不限
   const ratePages = Math.max(0, Number(pageRate) || 0)
   const rateSec = Math.max(0, Number(pageRateSec) || 0)
   const pageLimiter = (ratePages > 0 && rateSec > 0) ? { n: 0, until: 0 } : null
@@ -270,46 +335,46 @@ const runGalleryDownload = async ({
     if (!pageLimiter) return
     pageLimiter.n += 1
     if (pageLimiter.n >= ratePages) {
-      const now = Date.now()
-      const wait = pageLimiter.until - now
+      const wait = pageLimiter.until - Date.now()
       if (wait > 0) await sleep(Math.min(wait, 60000))
       pageLimiter.n = 0
       pageLimiter.until = Date.now() + rateSec * 1000
     }
   }
-  // 收页链接阶段也要报进度:1000+ 页的画廊这一步本身就要十几秒,界面不能只显示 0/0
-  const linkStats = {}
-  // ⚠️ 注意签名:listGalleryPageLinks(url, options) —— 第 16 轮我改这段时漏掉了第一个参数,
-  //    结果 options 被当成 url 传进去,一本都下不了(现象是 4 秒就 noPages)。
-  const links = await listGalleryPageLinks(galleryUrl, {
-    proxy, cookie, limit: 5000, maxPages: 200, stats: linkStats,
-    // 分页请求同样受进程级并发/速率约束(照 JHenTai:它连解析分页都排进同一个 executor)
-    gate,
-    onPage: (n) => onProgress({ total: 0, done: 0, failed: 0, bytes: 0, phase: 'links', linkCount: n })
-  })
-  // 一条都没收到时,区分「请求本身失败(限速/网络)」和「页面里确实没有页链接」
-  if (!links.length) {
-    const detail = String((linkStats && (linkStats.lastError || linkStats.lastEmpty)) || '')
-    // ★被封禁/限速时,收页阶段就一个链接都拿不到。这种要按「站点级」处理:
-    //   标 waiting 等解封,而不是 failed —— 否则一解封就自动重试的链路断掉。
-    const siteErr = ehSiteErrorOf(detail) || ehSiteErrorOf(String((linkStats && linkStats.lastEmpty) || ''))
-    if (siteErr && siteErr.kind !== 'reparse') {
-      const err = new Error('siteError: ' + siteErr.kind)
-      err.siteError = siteErr.kind
-      err.siteMessage = siteErr.message
-      throw err
+  const tick = async () => { if (reqTick) await reqTick.acquire() }
+
+  // ---------- 1. 先取第 0 个缩略图分页:拿到真实总页数与每页缩略图条数 ----------
+  onProgress({ total: 0, done: 0, failed: 0, bytes: 0, phase: 'links', linkCount: 0 })
+  let firstPage = null
+  let lastErr = null
+  for (let attempt = 0; attempt < 5; attempt++) {
+    if (state.stopped) throw new Error('stopped')
+    try {
+      await tick()
+      firstPage = await fetchThumbnailsPage(galleryUrl, 0, { proxy, cookie, gate, fresh: attempt > 0 })
+      break
+    } catch (e) {
+      lastErr = e
+      if (e && e.siteError) throw e
+      await sleep(Math.min(4000, 400 * Math.pow(2, attempt)))
     }
-    if (linkStats.failed) throw new Error('linksFailed: ' + (detail || 'request failed'))
-    if (linkStats.lastEmpty) throw new Error('linksFailed: ' + linkStats.lastEmpty)
-    throw new Error('noPages')
   }
-  // 目录名:默认**只用清理过的标题**(用户要的:不要 `4264378 - ` 这种前缀)。
-  // 只有「同名目录已经存在」时才加 gid 前缀区分,避免两本同名漫画下进同一个文件夹。
-  // 另外:如果这本以前已经按 `{gid} - {title}` 下过(断点续传),继续用老目录,不要新建一份。
+  if (!firstPage) {
+    const se = lastErr && lastErr.siteError
+    if (se) throw lastErr
+    throw new Error('linksFailed: ' + String((lastErr && lastErr.message) || 'request failed'))
+  }
+  const thumbPerPage = Math.max(1, firstPage.thumbnails.length)
+  // ★ 总数以 EH 的「of N images」为准(它才是权威);取不到才用调用方传的
+  const total = Math.max(
+    Number(firstPage.count) || 0,
+    Math.max(0, Number(knownPageCount) || 0),
+    firstPage.thumbnails.length
+  )
+
+  // ---------- 2. 目录(与旧版同一套规则,续传必须沿用) ----------
   let dir = ''
   if (fixedDir) {
-    // 任务记录里已经记过目录(第一次下载时定下来的):续传/继续一律用它。
-    // 以前每次重新推断,一旦推断出别的名字就新建空目录从头下 —— 已下好的文件被抛在原地。
     dir = path.isAbsolute(fixedDir) ? fixedDir : path.join(saveDir, fixedDir)
     try { fs.mkdirSync(dir, { recursive: true }) } catch (e) { /* 建不了再用推断 */ }
   }
@@ -321,9 +386,8 @@ const runGalleryDownload = async ({
     let dirName = plainName
     try {
       if (gid && fs.existsSync(path.join(saveDir, prefixedName))) {
-        dirName = prefixedName          // 老目录(以前带 gid 下过)→ 续传
+        dirName = prefixedName
       } else if (fs.existsSync(path.join(saveDir, plainName))) {
-        // 同名目录已存在:目录里任意一个 "数字.扩展名" 的非空文件就算是本画廊自己的
         let own = false
         try {
           own = fs.readdirSync(path.join(saveDir, plainName)).some(f => /^\d+\.[A-Za-z0-9]+$/.test(f) && fs.statSync(path.join(saveDir, plainName, f)).size > 0)
@@ -333,10 +397,6 @@ const runGalleryDownload = async ({
     } catch (e) { /* 读不了目录就当不存在 */ }
     dir = path.join(saveDir, dirName)
   }
-  // ★最后一道:最终目录必须在 saveDir 之内。
-  //   sanitizeName 只清理 `\ / : * ? " < > |`,不处理 ".." —— 一个标题正好是 ".." 时
-  //   path.join(saveDir, '..') 会指到下载目录的上级(再往上是哪就写哪了)。
-  //   多账户场景里「只读账户的写范围 = downloadPath」是硬约束,所以在真正 mkdir 之前拦一道。
   const resolvedRoot = path.resolve(saveDir)
   const resolvedDir = path.resolve(dir)
   if (resolvedDir !== resolvedRoot && !resolvedDir.startsWith(resolvedRoot + path.sep)) {
@@ -345,263 +405,179 @@ const runGalleryDownload = async ({
   dir = resolvedDir
   fs.mkdirSync(dir, { recursive: true })
 
-  // ★★真实总页数:EH 自己给的「of N images」是**权威值**,优先于调用方传进来的 pageCount。
-  //   linkStats.imageCount 由 listGalleryPageLinks 从第 0 个缩略图分页的 "Showing a - b of N images" 解析而来。
-  //   以前这里只认 knownPageCount(前端从书架带过来的),从在线搜索结果、详情页、阅读器发起的下载
-  //   一路传 0,于是 total 缩成 links.length —— 少收几页时**根本发现不了缺口**(完成判定只能看 failed),
-  //   用户看到的就是「明明没下完却显示已完成 + 封面空白」。
-  // ★ EH 的「of N images」优先;它取不到时才信前端传的 pageCount(那是书架卡片的旧值,
-  //   可能来自别的版本,把 total 撑大就会凭空造出「缺页」)。
-  const ehImageCount = Math.max(0, Number(linkStats && linkStats.imageCount) || 0)
-  const pageCount = ehImageCount > 0
-    ? ehImageCount
-    : Math.max(0, Number(knownPageCount) || 0)
-  // links 可能少收(EH 限速/反爬时静默丢页):与标注页数取大,计数不会出现 done > total
-  const total = Math.max(links.length, pageCount)
-  // 断点续传的初始计数:**先扫一遍目录里已下好的页**,让进度从真实值开始。
-  // ⚠ 只统计「落在 1..total 序号范围内」的文件 —— 以前是 /^0*\d+\./ 全收,
-  //   目录里混进超范围的旧文件(换过位数/换过总页数)就会让 done 虚高,把缺口盖住。
-  let existingDone = 0
-  let existingBytes = 0
-  // 实际落地的页集合:收尾时用它算「真正缺哪几页」,不再只靠 failed 计数判断有没有下完
+  // ---------- 3. 断点续传:先认磁盘上已经完好的页 ----------
   const havePage = new Set()
+  let existingBytes = 0
   try {
-    if (fs.existsSync(dir)) {
-      for (const f of fs.readdirSync(dir)) {
-        const m = /^(\d+)\.[a-z0-9]+$/i.exec(f)
-        if (!m) continue
-        const n = Number(m[1])
-        if (!Number.isFinite(n) || n < 1 || n > total) continue
-        const st = fs.statSync(path.join(dir, f))
-        // ★ 半截文件不算数(pageFileOk 见上):否则「3 KB 的残图」会让整本 done 且封面空白
-        if (pageFileOk(path.join(dir, f), st.size)) { havePage.add(n); existingDone += 1; existingBytes += st.size }
-      }
+    for (const f of fs.readdirSync(dir)) {
+      const m = /^(\d+)\.[a-z0-9]+$/i.exec(f)
+      if (!m) continue
+      const n = Number(m[1])
+      if (!Number.isFinite(n) || n < 1 || n > total) continue
+      const full = path.join(dir, f)
+      const st = fs.statSync(full)
+      if (pageFileOk(full, st.size)) { havePage.add(n); existingBytes += st.size }
     }
-  } catch (e) { /* 读不了就按 0 开始,不影响下载 */
-  }
+  } catch (e) { /* 读不了就按 0 开始 */ }
+
   const update = {
-    total, done: existingDone, failed: 0, bytes: existingBytes,
-    // EH 标注的真实页数(links 可能少收):上层用它持久化 pageCount,续传时不再丢
-    imageCount: pageCount
+    total, done: havePage.size, failed: 0, bytes: existingBytes, imageCount: total
   }
   onProgress({ ...update, dir })
 
-  // 补零位数固定(见 indexPad 的注释):有旧文件就沿用旧文件的位数,否则至少 4 位
   const pad = indexPad(dir, total)
-  // 续传用:目录里已经存在的页(按序号的数值索引,位数不同也认)
-  const existingIndex = buildExistingIndex(dir)
+
+  // ---------- 4. 每页三阶段(照 JHenTai) ----------
+  // imageHrefs[serialNo]   = 图片页地址(第 N 页缩略图里给的)
+  // imageUrls[serialNo]    = 已解析出的直链 { url, originalUrl, ext }
+  const imageHrefs = new Array(total).fill(null)
+  const imageUrls = new Array(total).fill(null)
+  // 已经请求过的缩略图分页 -> 解析结果(避免同一页反复请求)
+  const pageCache = new Map()
+
+  // 把某一分页的缩略图 href 摊到「按页号」的数组上
+  // ⚠ key 必须统一用 'p'+pageIndex:第一版这里 set 的是数字 key,ensureHref 查的是字符串 key,
+  //   两边对不上 -> 第 0 页永远被判成「没取过」-> 每页都重新请求 + 死循环重试。
+  const absorbPage = (info, pageIndex) => {
+    pageCache.set('p' + pageIndex, info)
+    for (let i = info.from; i <= info.to; i++) {
+      const href = info.thumbnails[i - info.from]
+      if (href) imageHrefs[i] = href
+    }
+  }
+  absorbPage(firstPage, 0)
+
+  // 取「第 serialNo 页」所在的缩略图分页(必要时请求;同页并发只请求一次)
+  const ensureHref = async (serialNo) => {
+    if (imageHrefs[serialNo]) return imageHrefs[serialNo]
+    const pageIndex = Math.floor(serialNo / thumbPerPage)
+    const key = 'p' + pageIndex
+    // 已有解析结果(上面 absorbPage 放进去的 / 之前请求过的)直接用
+    if (!pageCache.has(key)) {
+      // 并发合并:同一个分页只发一次请求
+      const pending = (async () => {
+        await tick()
+        return fetchThumbnailsPage(galleryUrl, pageIndex, { proxy, cookie, gate })
+      })()
+      pageCache.set(key, pending)
+    }
+    const got = pageCache.get(key)
+    let info = null
+    try {
+      info = await got
+    } catch (e) {
+      pageCache.delete(key)   // 失败不缓存,下次还能重试
+      throw e
+    }
+    if (info && info.thumbnails) absorbPage(info, pageIndex)
+    return imageHrefs[serialNo] || null
+  }
+
+  // 换源重试:直链失效(死 H@H 节点)时重取图片页换节点
+  const resolveUrlOnce = async (href, reloadKey, fresh) => {
+    await tick()
+    if (gate && gate.acquire) await gate.acquire()
+    return resolveImagePage(href, { proxy, cookie, reloadKey, fresh })
+  }
+
+  const downloadOne = async (serialNo) => {
+    const index = serialNo + 1
+    const name = String(index).padStart(pad, '0')
+
+    // 阶段①:已下好(续传命中)
+    if (havePage.has(index)) return 'skip'
+
+    // 阶段③→④:先要 href,再要直链
+    let href = await ensureHref(serialNo)
+    if (!href) throw new Error('页链接缺失(EH 限速时该页的缩略图分页可能没取到)')
+
+    let info = imageUrls[serialNo]
+    let reloadKey = (info && info.reloadKey) || ''
+    const maxAttempts = 8
+    let lastError = null
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      if (state.stopped) throw new Error('stopped')
+      try {
+        if (!info) {
+          info = await resolveUrlOnce(href, reloadKey, attempt > 0)
+          imageUrls[serialNo] = info
+        }
+        reloadKey = info.reloadKey || reloadKey
+        // 站点级错误(封禁/配额):整本停,不再逐页撞
+        if (info.siteError && info.siteError.kind !== 'reparse') {
+          const err = new Error('siteError: ' + info.siteError.kind)
+          err.siteError = info.siteError.kind
+          err.siteMessage = info.siteError.message
+          throw err
+        }
+        // 原图只下原图;该页压根没有原图链接时才用普通图
+        const target = original ? (info.originalUrl || info.url) : info.url
+        if (!target) { lastError = new Error('noImageUrl'); info = null; continue }
+        const full = path.join(dir, name + '.' + extOf(target))
+        const bytes = gate && gate.slot
+          ? await gate.slot(() => downloadFile(target, full, { proxy, cookie, referer: href }))
+          : await downloadFile(target, full, { proxy, cookie, referer: href })
+        havePage.add(index)
+        update.done = havePage.size
+        update.bytes += bytes
+        if (limiter) await limiter.add(bytes)
+        if (pageLimiter) await pageTick()
+        onProgress({ ...update, dir })
+        return 'ok'
+      } catch (e) {
+        lastError = e
+        if (e && e.siteError) throw e
+        // 原图被 GP 挡下:整本停下来等额度
+        if (original && /requires GP|not have enough|gp\b/i.test(String((e && e.message) || ''))) {
+          update.gpBlocked = (update.gpBlocked || 0) + 1
+          update.lastError = String(e.message)
+          state.stopped = true
+          const err = new Error('siteError: gp')
+          err.siteError = 'gp'
+          throw err
+        }
+        // 直链坏了:丢掉已解析的直链,下一轮重取图片页换 H@H 节点
+        info = null
+        imageUrls[serialNo] = null
+        await sleep(Math.min(3200, 400 * Math.pow(2, Math.min(attempt, 3))))
+      }
+    }
+    throw lastError || new Error('downloadFailed')
+  }
+
+  // ---------- 5. 并发跑完 0..total-1 ----------
   let cursor = 0
   const worker = async () => {
-    while (cursor < total) {
+    for (;;) {
       if (state.stopped) return
-      const i = cursor++
-      const index = i + 1
-      const name = String(index).padStart(pad, '0')
-      // 超过已知页数的页(links 没收够)没有页地址可下:直接记失败,不再去撞 EH
-      if (i >= links.length) { update.failed += 1; update.lastError = '页链接缺失( EH 限速时可能少收 )'; onProgress({ ...update, dir }); continue }
+      const serialNo = cursor++
+      if (serialNo >= total) return
+      if (havePage.has(serialNo + 1)) { onProgress({ ...update, dir }); continue }
       try {
-        // 断点续传:这一页的文件已经下好了(非空)就跳过 —— 暂停后再继续不用从头再来。
-        // ⚠️ 这里**不能再** update.done += 1:启动时已经预扫过一遍全部已下好的页(见 existingDone),
-        //    再加一次就会重复计数,done 很快超过 total。
-        // ⚠️ 用启动时建好的索引(按序号数值匹配):位数不一致(001.jpg / 0001.jpg)也认得上,
-        //    而且不用每页都 readdirSync 一次(1000 页 × 整目录扫描 = 明显卡顿)。
-        const existing = existingIndex.get(index) || null
-        if (existing) {
-          const st = fs.statSync(path.join(dir, existing))
-          // ★ 用 pageFileOk 而不是 size > 0:半截文件要继续下,不能当成「已下好」跳过
-          if (pageFileOk(path.join(dir, existing), st.size)) { havePage.add(index); onProgress({ ...update, dir }); continue }
-          // 空壳 / 半截文件(上次下到一半被中断):先删掉,免得这一页最后留下 001.jpg + 0001.jpg 两份
-          try { fs.rmSync(path.join(dir, existing), { force: true }) } catch (e) { /* 删不掉就让它留着 */ }
-        }
-        // 取图 + 下载;失败就按 JHenTai 的办法「重取一次图片页」换一个 H@H 节点重试
-        // (实测:同一本里奇数页所在的节点 TLS 直接断,重取后就落到能用的节点上)
-        let lastErr = null
-        let reloadKey = ''
-        // 换源重试次数:EH 的 H@H 节点里确实有死节点,多换几次才能绕开。
-        // 以前固定 6 次,但每次只 sleep 400ms —— 节点被限速时这点间隔根本不够,
-        // 于是「一页反复失败、最后整本标失败」。改成递增退避(0.4s → 3.2s,最多 8 次)。
-        const maxAttempts = 8
-        for (let attempt = 0; attempt < maxAttempts; attempt++) {
-          if (state.stopped) return
-          try {
-            // 请求节流:取图片页、下图片各算一个请求(与 JHenTai 的 Rate 一致)
-            if (reqTick) await reqTick.acquire()
-            if (gate && gate.acquire) await gate.acquire()
-            // attempt > 0 = 换节点重试:必须先清掉这一页的页面缓存(照 JHenTai reParse 的 removeCacheByUrl),
-            // 否则重试拿到的还是同一份「限速/封禁」页,8 次等于 1 次。
-            const info = await resolveImagePage(links[i], { proxy, cookie, reloadKey, fresh: attempt > 0 })
-            reloadKey = info.reloadKey || reloadKey
-            // ★站点级错误(封禁 / 配额 / 账号问题):照 JHenTai _pauseOnSiteError —— 整本停下来,
-            //   别再对剩下的每一页各砸 8 次重试。这是「最后几张永远下不完」最直接的成因:
-            //   被 ban 之后继续砸请求,只会在解封前反复失败、把封禁续期。
-            if (info.siteError && info.siteError.kind !== 'reparse') {
-              const se = info.siteError
-              update.lastError = se.message || se.kind
-              update.siteBlocked = se.kind
-              state.stopped = true
-              onProgress({ ...update, dir })
-              // 交给外层:标记 waiting,并按 retry 设置自动重试
-              const err = new Error('siteError: ' + se.kind)
-              err.siteError = se.kind
-              throw err
-            }
-            // 原图:只下原图。**不再退回普通图** —— 用户要的是原图,拿不到就留着让任务等
-            // (EH 高峰期会说「需要 GP」,等额度恢复后点「继续」接着下即可)。
-            // 只有当这一页压根没有原图链接时才用普通图(那不是失败,是 EH 就没给原图)。
-            const target = original ? (info.originalUrl || info.url) : info.url
-            if (!target) { lastErr = new Error('noImageUrl'); continue }
-            if (reqTick) await reqTick.acquire()
-            if (gate && gate.acquire) await gate.acquire()
-            // 抢全局并发槽再下:全局槽数 = 设置里的「同时下载数」,不是每本各自一份
-            const bytes = gate && gate.slot
-              ? await gate.slot(() => downloadFile(target, path.join(dir, name + '.' + extOf(target)), { proxy, cookie, referer: links[i] }))
-              : await downloadFile(target, path.join(dir, name + '.' + extOf(target)), { proxy, cookie, referer: links[i] })
-            havePage.add(index)
-            update.done += 1
-            update.bytes += bytes
-            if (limiter) await limiter.add(bytes)
-            if (pageLimiter) await pageTick()
-            lastErr = null
-            break
-          } catch (e) {
-            lastErr = e
-            // 站点级错误(见上面的 siteError 分支):整本停,绝不再对剩下的页重试
-            if (e && e.siteError) return
-            // EH 因为额度/配额拒绝原图(实测回纯文本「Downloading original files … requires GP」):
-            // 这不是这一页的问题,是账号额度问题 —— 整本停下来进「等待中」,别再一页页去撞 EH
-            if (original && /requires GP|not have enough|gp\b/i.test(String((e && e.message) || ''))) {
-              update.gpBlocked = (update.gpBlocked || 0) + 1
-              update.lastError = String(e.message)
-              state.stopped = true
-              onProgress({ ...update, dir })
-              return
-            }
-            // 递增退避:第 n 次失败后等 0.4s * 2^(n-1),上限 3.2s。
-            // 给被限速的节点一点恢复时间,比死磕 400ms 成功率高得多。
-            const backoff = Math.min(3200, 400 * Math.pow(2, Math.min(attempt, 3)))
-            await sleep(backoff)
-          }
-        }
-        if (lastErr) throw lastErr
-      } catch (e) {
-        // 站点级封禁/配额:不是「这一页失败」,不计数(failed 只记真正的坏页),
-        // 标签由上一层置为 waiting 并安排自动重试。
-        if (e && e.siteError) {
-          update.lastError = e.message
-        } else {
-          update.failed += 1
-          update.lastError = String((e && e.message) || e)
-        }
-      }
-      onProgress({ ...update, dir })
-    }
-  }
-  await Promise.all(Array.from({ length: Math.max(1, Math.min(concurrency, total)) }, worker))
-
-  // ★补缺轮:worker 正常跑完后,对「有页链接但磁盘上还没有」的页再补抓一次。
-  //   为什么要单独一轮:续传时那些命中已有文件的页全程走 continue,不会发请求,
-  //   于是「链接够但文件缺」(上次写盘中断、被查杀删掉、位数不一致)永远补不上,
-  //   而 failed 又是 0 —— 表现就是「显示已完成,但页数不够」。
-  // ★第一件事:如果缺的页「连页链接都没有」(收页阶段被限速吞掉),先补收一次页链接。
-  //   照 JHenTai parseImageHrefTask:哪一页缺,就重新解析覆盖它的那一页缩略图分页;
-  //   这里用「整体重收一次」实现,效果等价且实现简单。重收时若撞上封禁,按站点级处理。
-  //   不加这一步的话,188-190 这种「压根没有链接」的缺口永远不会触发任何请求,
-  //   封禁也就永远检测不到 —— 界面只会显示「还缺 3 页」,用户点继续也没用。
-  if (!state.stopped && !update.siteBlocked && havePage.size < total) {
-    const needMoreLinks = (() => {
-      for (let n = 1; n <= total; n++) if (!havePage.has(n) && n > links.length) return true
-      return false
-    })()
-    if (needMoreLinks) {
-      try {
-        update.phase = 'links'
-        onProgress({ ...update, dir })
-        // 用独立的 stats:上一次收页的残留(尤其 lastEmpty)会把这次的结果带偏
-        const againStats = {}
-        // ★必须先清掉画廊首页/各分页的缓存,否则这次「重收」拿到的还是第一次那份 187 条
-        //   (页面缓存 TTL 1 小时),既补不到链接、也看不到封禁 —— 等于白跑一趟。
-        for (let pg = 0; pg < 40; pg++) {
-          try { pageCacheDelete(pg === 0 ? galleryUrl : galleryUrl + (galleryUrl.includes('?') ? '&' : '?') + 'p=' + pg, cookie) } catch (e) { /* 忽略 */ }
-        }
-        const again = await listGalleryPageLinks(galleryUrl, {
-          proxy, cookie, limit: 5000, maxPages: 200, stats: againStats, gate
-        })
-        if (again.length > links.length) {
-          // 补到的链接追加到后面(前面已解析过的不动,序号含义不变)
-          for (let k = links.length; k < again.length; k++) links.push(again[k])
-        } else if (!again.length) {
-          // ★一条都没补到:先看是不是被封禁/限速(200 + 纯文本),这才是真实原因。
-          //   以前这里静默跳过,于是「缺口 + 被封禁」只报成「还缺 3 页」,
-          //   用户点「继续」也补不上(每次都被 ban),而自动重试链路也不会启动。
-          const detail = String((againStats && (againStats.lastError || againStats.lastEmpty)) || '')
-          const siteErr = ehSiteErrorOf(detail)
-          if (siteErr && siteErr.kind !== 'reparse') {
-            update.siteBlocked = siteErr.kind
-            update.lastError = siteErr.message || siteErr.kind
-            state.stopped = true
-          }
-        }
+        await downloadOne(serialNo)
       } catch (e) {
         if (e && e.siteError) {
-          update.siteBlocked = e.siteError
           update.lastError = e.siteMessage || e.siteError
+          if (!update.siteBlocked) update.siteBlocked = e.siteError
           state.stopped = true
+          return
         }
+        if (String((e && e.message) || '') === 'stopped') return
+        update.failed += 1
+        update.lastError = String((e && e.message) || e)
+        onProgress({ ...update, dir })
       }
-      update.phase = ''
     }
   }
+  await Promise.all(Array.from({ length: Math.max(1, Math.min(concurrency, total)) }, () => worker()))
+  void lastErr
 
-  if (!state.stopped && !update.siteBlocked) {
-    const retryPages = []
-    for (let n = 1; n <= links.length; n++) if (!havePage.has(n)) retryPages.push(n)
-    if (retryPages.length) {
-      update.phase = 'fill'
-      onProgress({ ...update, dir })
-      for (const index of retryPages) {
-        if (state.stopped || update.siteBlocked) break
-        const name = String(index).padStart(pad, '0')
-        const pageUrl = links[index - 1]
-        try {
-          if (reqTick) await reqTick.acquire()
-          if (gate && gate.acquire) await gate.acquire()
-          const info = await resolveImagePage(pageUrl, { proxy, cookie, fresh: true })
-          if (info.siteError && info.siteError.kind !== 'reparse') {
-            update.siteBlocked = info.siteError.kind
-            update.lastError = info.siteError.message || info.siteError.kind
-            state.stopped = true
-            break
-          }
-          const target = original ? (info.originalUrl || info.url) : info.url
-          if (!target) { update.failed += 1; update.lastError = 'noImageUrl'; continue }
-          if (gate && gate.acquire) await gate.acquire()
-          const bytes = await (gate && gate.slot
-            ? gate.slot(() => downloadFile(target, path.join(dir, name + '.' + extOf(target)), { proxy, cookie, referer: pageUrl }))
-            : downloadFile(target, path.join(dir, name + '.' + extOf(target)), { proxy, cookie, referer: pageUrl }))
-          havePage.add(index)
-          update.bytes += bytes
-          update.done = havePage.size
-          onProgress({ ...update, dir })
-        } catch (e) {
-          update.failed += 1
-          update.lastError = String((e && e.message) || e)
-          onProgress({ ...update, dir })
-        }
-      }
-      update.phase = ''
-    }
-  }
-
-  // ★收尾对账:以「磁盘上真实存在的页」为准,而不是只信 done/failed 两个计数器。
-  //   这就是「187/190 却显示已完成」的根因 —— 以前只要 failed === 0 就判 done,
-  //   而续传时命中已有文件的页全程走 continue(既不 +done 也不 +failed),
-  //   缺的几页如果 links 没收全或被限速吞掉,failed 依然是 0。
+  // ---------- 6. 收尾对账:以磁盘上真实完好的页为准 ----------
   const missingPages = []
   for (let n = 1; n <= total; n++) if (!havePage.has(n)) missingPages.push(n)
   update.done = havePage.size
   update.missing = missingPages.length
   if (missingPages.length) {
-    // 把缺口压成区间,方便界面/日志一眼看出缺哪几页
     update.missingRanges = (() => {
       const out = []
       let s = missingPages[0]; let prev = missingPages[0]
@@ -663,6 +639,8 @@ const downloadOnePage = async ({ url, originalUrl, pageUrl, original = false, sa
 
 module.exports = {
   sanitizeName, extOf, resolveImagePage, downloadFile, runGalleryDownload, downloadOnePage,
+  // 缩略图分页解析(照 JHenTai detailPage2RangeAndThumbnails):单页重下 / 诊断也要同一套口径
+  parseThumbnailsPage, fetchThumbnailsPage,
   // 滑动窗口请求节流:紳士漫畫下载(index.js 的 wnacg-download)复用同一套算法,
   // 免得两处限速行为不一致。
   createRequestTicker,
