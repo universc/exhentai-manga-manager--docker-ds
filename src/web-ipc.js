@@ -213,11 +213,14 @@ if (typeof window !== 'undefined' && !window.ipcRenderer) {
   //       慢通道最多同时 2 条,永远给界面留至少 4 条连接。
   const IPC_TIMEOUT_MS = 120 * 1000
   const IPC_TIMEOUT_LONG_MS = 30 * 60 * 1000
+  // 个别通道的特殊超时:wnacg-download 是「整本跑完才 resolve」的长作业(见 index.js 注释),
+  // 一本大合集能跑一小时;给它 3 小时,避免下载还在跑、前端却先报「请求超时」。
+  const IPC_TIMEOUT_BY_CHANNEL = { 'wnacg-download': 3 * 60 * 60 * 1000 }
   const SLOW_CHANNELS = new Set([
     'load-book-list', 'import-sqlite', 'move-downloads', 'move-local-book',
     'delete-local-book', 'rename-local-book', 'regenerate-cover',
     'ai-colorize-image', 'ai-translate-text', 'extract-image-text', 'ai-save-text',
-    'eh-debug-download', 'eh-debug-links',
+    'eh-debug-download', 'eh-debug-links', 'wnacg-download',
   ])
   const SLOW_MAX_CONCURRENT = 2
   let slowRunning = 0
@@ -236,7 +239,7 @@ if (typeof window !== 'undefined' && !window.ipcRenderer) {
   const postIpc = async (channel, args) => {
     const slow = SLOW_CHANNELS.has(channel)
     if (slow) await acquireSlowSlot()
-    const timeoutMs = slow ? IPC_TIMEOUT_LONG_MS : IPC_TIMEOUT_MS
+    const timeoutMs = IPC_TIMEOUT_BY_CHANNEL[channel] || (slow ? IPC_TIMEOUT_LONG_MS : IPC_TIMEOUT_MS)
     const controller = new AbortController()
     // 定时器到点就 abort:即使服务端永远不回包,连接也会被立刻释放
     const timer = setTimeout(() => controller.abort(), timeoutMs)

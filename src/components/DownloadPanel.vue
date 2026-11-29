@@ -37,14 +37,20 @@
       </template>
     </div>
     <!-- 任务列表:整体是列表模式(一行一条:左封面 + 右信息) -->
-    <div class="download-list" v-if="!previewTask">
+    <!-- 空白处右键不弹菜单(没有明确对象),连浏览器默认菜单也一起吞掉,避免误以为「点了没反应」 -->
+    <div class="download-list" v-if="!previewTask" @contextmenu.prevent>
       <!-- 下载目录没设置/不可用:不只显示一句死文案,直接给个能点的入口(C2) -->
       <div v-if="pathMissing" class="download-hint">
         {{ $t('m.downloadNeedPath') }}
         <el-button size="small" text type="primary" @click="$emit('open-setting')">{{ $t('m.downloadOpenSetting') }}</el-button>
       </div>
       <EmptyState v-if="!taskViews.length" class="download-empty" :title="$t('m.downloadEmpty')" />
-      <div v-for="tv in taskViews" :key="tv.id" class="download-item">
+      <div
+        v-for="tv in taskViews"
+        :key="tv.id"
+        class="download-item"
+        @contextmenu.stop.prevent="$emit('task-context', $event, tv.task)"
+      >
         <!-- 右侧一条竖轴:X(顶)/ 移动(中)/ 垃圾桶(底),三者 right:4 对齐 -->
         <el-button
           class="download-item-close"
@@ -259,6 +265,9 @@ const emit = defineEmits([
   'open-setting',
   // 预览头部「整本重新下载」:由 App.vue 的 confirmRestartDownload 接住(会先弹确认)
   'restart-book',
+  // 任务行右键:App.vue 按状态/源拼菜单(继续暂停 / 重新下载 / 切换源 / 移动至)。
+  // 空白处不弹 —— 没有明确的操作对象。
+  'task-context',
 ])
 
 // 绅士漫画记录:逐页图下载有目录,点封面可预览已下好的页;

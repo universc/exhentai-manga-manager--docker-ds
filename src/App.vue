@@ -455,6 +455,7 @@
         @preview-img-error="onPreviewImgError"
         @retry-img="retryPreviewImg"
         @restart-book="confirmRestartDownload(previewTask)"
+        @task-context="onTaskContextMenu"
         @open-setting="openDownloadSetting"
       />
     </template>
@@ -5531,7 +5532,9 @@ export default defineComponent({
     // 绅士漫画下载记录在右栏里的小标签:标明来源站点和线路(阅读 / Server 1 / Server 2)
     wnacgTaskTag (task) {
       if (!task || task.source !== 'wnacg') return ''
-      return '绅士漫画 · ' + (task.modeLabel || { read: '阅读', server1: 'Server 1', server2: 'Server 2' }[task.mode] || '')
+      // 一律用 task.mode 现算:记录上的 modeLabel 是建任务时写死的中文,
+      // 「切换源重新下载」换了线路之后它会过期,标签就会显示成旧线路。
+      return '绅士漫画 · ' + this.wnacgModeLabel(task.mode)
     },
     // 能不能「移动」:只有**下载完成**的任务才给移(暂停/失败/下载中的都不动)。
     // 绅士漫画的逐页图是目录、Server1/2 是单个 zip,两者都能移进本地库(走 wnacg-download-move)。
@@ -5718,6 +5721,117 @@ export default defineComponent({
       })
       this.$contextmenu({ x: e.x, y: e.y, items })
     },
+    // ---------- 任务记录行右键菜单 ----------
+    // 只有右键到**某一条记录**才出菜单;空白处不弹(没有明确的操作对象)。
+    // 菜单按「有效状态 + 下载源」拼:
+    //   未完成(下载中/暂停/失败/等待) → 继续下载·暂停下载 / 重新下载 / 切换源重新下载
+    //   已完成                        → 重新下载 / 切换源重新下载 / 移动至
+    // ⚠ 用「有效状态」而不是原始 status:后端标了 done 但磁盘缺页的记录要按未完成处理,
+    //   否则会给出「移动至」(把缺页目录搬进书库)。
+    onTaskContextMenu (e, task) {
+      if (!task) return
+      const status = this.downloadEffectiveStatus(task)
+      const done = status === 'done'
+      const running = status === 'downloading'
+      const items = []
+      if (!done) {
+        items.push({
+          id: 'toggle',
+          // 用户口径:这一条就是「继续下载 / 暂停下载」,按当前状态二选一
+          label: running ? this.$t('m.pauseDownload') : this.$t('m.resumeDownload'),
+          onClick: () => this.downloadAction(task, running ? 'pause' : 'resume')
+        })
+      }
+      items.push({
+        id: 'restart',
+        label: this.$t('m.downloadRestartMenu'),
+        onClick: () => this.confirmRestartDownload(task)
+      })
+      const srcItems = this.downloadSourceMenuItems(task)
+      if (srcItems.length) {
+        items.push({
+          id: 'switchSource',
+          label: this.$t('m.downloadSwitchSource'),
+          children: srcItems
+        })
+      }
+      // 「移动至」跟着设置走:有默认移动路径就直接移,没有就弹本地库文件夹选择器
+      //(moveOneDownload 里已经是这套逻辑,这里只管把入口摆出来)
+      if (done && this.canMoveDownload(task)) {
+        items.push({
+          id: 'move',
+          label: this.$t('m.downloadMoveTo'),
+          onClick: () => this.moveOneDownload(task)
+        })
+      }
+      this.$contextmenu({ x: e.x, y: e.y, items })
+    },
+    // 「切换源重新下载」的子菜单
+    //   EH:普通图 / 原图 / H@H 归档(服务端打包的 zip,分辨率、体积、GP 在弹窗里选)
+    //   绅士漫画:另外两条线路(阅读 / Server 1 / Server 2)
+    downloadSourceMenuItems (task) {
+      if (!task) return []
+      if (task.source === 'wnacg') {
+        const cur = String(task.mode || 'read')
+        return ['read', 'server1', 'server2']
+          .filter(m => m !== cur)
+          .map(m => ({
+            id: 'src-' + m,
+            label: this.wnacgModeLabel(m),
+            onClick: () => this.confirmRestartDownload(task, { mode: m })
+          }))
+      }
+      const items = [
+        {
+          id: 'src-normal',
+          label: this.$t('m.downloadSourceNormal'),
+          checked: !task.original,
+          // 点当前源不再重复确认(重下会清空文件,误点代价太大)
+          onClick: () => { if (task.original) this.confirmRestartDownload(task, { original: false }) }
+        },
+        {
+          id: 'src-original',
+          label: this.$t('m.downloadSourceOriginal'),
+          checked: !!task.original,
+          onClick: () => { if (!task.original) this.confirmRestartDownload(task, { original: true }) }
+        }
+      ]
+      // H@H 归档要读 EH 的 archiver 页(只读账户没这个通道):与详情页那颗 H@H 按钮同一口径
+      if (!this.viewerRole) {
+        items.push({
+          id: 'src-hh',
+          label: this.$t('m.downloadSourceHH'),
+          divided: true,
+          onClick: () => this.openHhForTask(task)
+        })
+      }
+      return items
+    },
+    // 线路文案(阅读 / Server 1 / Server 2):下载入口、记录标签、右键菜单共用一套
+    wnacgModeLabel (mode) {
+      return {
+        read: this.$t('m.seriesDlModeRead'),
+        server1: 'Server 1',
+        server2: 'Server 2'
+      }[mode] || String(mode || '')
+    },
+    // 下载记录 → H@H 归档:记录里只有画廊 URL,归档页链接(archiver.php)要现解析
+    //(与「详情页 H@H 按钮」同一个弹窗,只是入口不同)
+    async openHhForTask (task) {
+      if (!task) return
+      let url = String(task.archivePageUrl || '').trim()
+      if (!url) {
+        this.printMessage('info', this.$t('m.hhLoading'))
+        try {
+          const host = String(task.url || '').replace(/^https?:\/\//i, '').split('/')[0] || EX_HOST
+          const detail = parseGalleryDetail(await this.fetchExHtml(task.url), host)
+          url = String((detail && detail.archivePageUrl) || '').trim()
+        } catch (e) { url = '' }
+      }
+      if (!url) { this.printMessage('warning', this.$t('m.hhNoArchive')); return }
+      this.hhDialogUrl = url
+      this.hhDialogVisible = true
+    },
     // 单页重新下载:只重下这一页(覆盖同名文件),其它页不动。
     // ★后端已改成「立刻返回、后台下载」:这里只负责入队 + 打上「重下中」标记,
     //   最终成败由 eh-download-page-result 推回来(见 onPageRedownloadResult)。
@@ -5774,25 +5888,45 @@ export default defineComponent({
       // 后端已按磁盘重数过这条记录(✗ / done / missing 都变了):拉一次最新状态
       this.refreshDownloadRecords()
     },
-    // 整本重新下载:先确认(会删掉已经下好的文件从头下),再走 eh-download-action 的 restart
-    async confirmRestartDownload (task) {
+    // 整本重新下载:先确认(会删掉已经下好的文件从头下),再走对应通道的 restart。
+    // opts.original(EH 换图源:原图/普通图)/ opts.mode(绅士漫画换线路:read/server1/server2)
+    // —— 「切换源重新下载」复用这一条,只是换了确认文案与额外参数。
+    async confirmRestartDownload (task, opts = {}) {
       if (!task) return
+      const extra = {}
+      let srcLabel = ''
+      if (typeof opts.original === 'boolean') {
+        extra.original = opts.original
+        srcLabel = opts.original ? this.$t('m.downloadSourceOriginal') : this.$t('m.downloadSourceNormal')
+      } else if (opts.mode) {
+        extra.mode = opts.mode
+        srcLabel = this.wnacgModeLabel(opts.mode)
+      }
+      const switching = !!srcLabel
       try {
-        await ElMessageBox.confirm(this.$t('m.downloadRestartConfirm'), this.$t('m.previewRedownloadAll'), { type: 'warning' })
+        await ElMessageBox.confirm(
+          switching
+            ? this.$t('m.downloadSwitchSourceConfirm', { src: srcLabel })
+            : this.$t('m.downloadRestartConfirm'),
+          switching ? this.$t('m.downloadSwitchSource') : this.$t('m.previewRedownloadAll'),
+          { type: 'warning' }
+        )
       } catch (err) { return }
       let r = null
       try {
         // 绅士漫画任务的「重下」走自己的通道(会先删掉已下好的那一件,再从头下)
         r = await ipcRenderer.invoke(
           task && task.source === 'wnacg' ? 'wnacg-download-action' : 'eh-download-action',
-          { id: task.id, action: 'restart' }
+          { id: task.id, action: 'restart', ...extra }
         )
       } catch (e) {
         this.printMessage('error', this.$t('m.downloadFailed') + ': ' + this.ipcErrorText(e))
         return
       }
       if (r && r.ok) {
-        this.printMessage('success', this.$t('m.downloadRestarted'))
+        this.printMessage('success', switching
+          ? this.$t('m.downloadSourceSwitched', { src: srcLabel })
+          : this.$t('m.downloadRestarted'))
         this.refreshDownloadRecords()
         // 预览还停在这条任务上:进度归零了,就地重刷一次
         if (this.previewTask && this.previewTask.id === task.id) this.refreshDownloadPreview()

@@ -601,7 +601,11 @@ const IPC_LONG_CHANNELS = new Set([
   'ai-colorize-image', 'ai-translate-text', 'extract-image-text', 'ai-save-text',
   'eh-debug-download', 'eh-debug-links', 'wnacg-download', 'eh-download-gallery',
 ])
-const ipcTimeoutOf = (channel) => (IPC_LONG_CHANNELS.has(channel) ? IPC_TIMEOUT_LONG_MS : IPC_TIMEOUT_DEFAULT_MS)
+const ipcTimeoutOf = (channel) => {
+  // wnacg-download 是「整本跑完才 resolve」的长作业,3 小时还没返回才算异常(与前端同一口径)
+  if (channel === 'wnacg-download') return 3 * 60 * 60 * 1000
+  return IPC_LONG_CHANNELS.has(channel) ? IPC_TIMEOUT_LONG_MS : IPC_TIMEOUT_DEFAULT_MS
+}
 const IPC_TIMED_OUT = Symbol('ipc-timeout')
 
 app.post('/api/ipc/:channel', async (req, res) => {

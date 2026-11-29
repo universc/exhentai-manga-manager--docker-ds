@@ -6237,6 +6237,15 @@ ipcMain.handle('wnacg-download-action', async (event, arg) => {
     if (artifact) {
       try { fs.rmSync(artifact, { recursive: true, force: true }) } catch (e) { /* 忽略 */ }
     }
+    // 「切换源重新下载」:绅士漫画的源就是三条线路(阅读=逐页图 / Server1、Server2=单个 zip)。
+    // 旧产物已经在上面按 dir/filePath 删掉了(两种形态都覆盖),这里只换线路标记,
+    // runWnacgJob 会按新的 rec.mode 走对应流程。
+    const wantMode = String((arg && arg.mode) || '')
+    if (['read', 'server1', 'server2'].includes(wantMode) && wantMode !== t.mode) {
+      t.mode = wantMode
+      // 记录上的 modeLabel 是建任务时写死的,一起更新,别让老界面读到旧线路
+      t.modeLabel = { read: '阅读', server1: 'Server 1', server2: 'Server 2' }[wantMode] || wantMode
+    }
     t.done = 0
     t.failed = 0
     t.bytes = 0
@@ -7098,6 +7107,13 @@ ipcMain.handle('eh-download-action', async (event, arg) => {
     // 只读账户:这一步会 rmSync(t.dir),必须先过「记录在下载目录内」的闸门
     const denied = ensureInsideDownloadPath()
     if (denied) return { ok: false, error: denied }
+    // 「切换源重新下载」:EH 的源就是「原图 / 普通图」。
+    // 传了 original 就先改记录的取图口径,再照 restart 的流程从头下 ——
+    // 文件名/目录不变,改的只是每页取哪个 URL(原图链接要 GP,拿不到自动退回普通图)。
+    if (arg && typeof arg.original === 'boolean' && !!t.original !== arg.original) {
+      t.original = arg.original
+      emitToRenderer('eh-download-progress', publicDownload(t))
+    }
     if (t.state) t.state.stopped = true
     // 已经移到库里的记录:重新下载要回到**下载目录**、按原来的目录名重建,
     // 绝不能把库里的那本书当成下载目录(会写坏用户已入库的漫画)。
