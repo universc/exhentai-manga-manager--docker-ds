@@ -1,5 +1,30 @@
 # 更新记录
 
+## v1.19.6(2026-11-30)
+
+### 修复:「测试代理」假通过(缓存造成的误报)
+
+`test-proxy` 走 `ehLogin.request()`,而那个请求层有一层**页面缓存**,
+缓存 key 只含「URL + Cookie」——**不含代理**。测试的 URL 又永远是 `https://e-hentai.org/`,
+于是只要一小时内成功取过一次(用别的代理、或直连),之后填一个**根本连不上**的代理,
+测试照样秒回缓存的 200。
+
+线上实测确认:`http://localhost:7890`(容器内 ECONNREFUSED)返回
+`ok:true, status:200, ms:1, bytes:62841` —— 和真代理返回的字节数一模一样,就是缓存。
+
+- `test-proxy` 改成 `cache: false`,每次真发请求(真代理实测 472ms,死代理 935ms 后报错);
+- 失败原因会把 `AggregateError` 扒成具体 code(`ECONNREFUSED` / `ETIMEDOUT` …),
+  不再只显示三个字的 "AggregateError"。
+
+### 改进:网页版(Docker)下的 localhost 提示
+
+容器的网络是 `exhentai-manga-manager_default`(172.19.0.x),`localhost` = **容器自己**;
+NAS 宿主机上的代理明明在 `*:7890` 监听,容器里连它却是 ECONNREFUSED ——
+这也是「填 `192.168.1.10:7890` 能用、填 `localhost:7890` 不能用」的唯一原因。
+
+- 设置页代理输入框下面加了一行说明(仅网页版显示);
+- 测试失败且代理主机是回环地址时,提示里直接给出正确写法(NAS 局域网 IP)。
+
 ## v1.19.5(2026-11-29)
 
 ### 新增:设置 → 下载设置 →「取消重新下载的提示」(默认启用)

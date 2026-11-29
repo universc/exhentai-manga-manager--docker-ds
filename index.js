@@ -4568,7 +4568,12 @@ ipcMain.handle('test-proxy', async (event, arg) => {
   const testUrl = String((arg && arg.url) || 'https://e-hentai.org/')
   const started = Date.now()
   const cookie = ehCookieHeader()
-  const opts = { timeout: 15000, cookie }
+  // ★ cache: false 是必须的。request() 的页面缓存 key 只含「URL + Cookie」,**不含代理**,
+  //   而这里测的永远是同一个 URL(https://e-hentai.org/)。
+  //   以前不关缓存 → 只要一小时内成功取过一次(哪怕用的是另一个代理或直连),
+  //   之后填一个**根本连不上**的代理也照样秒回 200 → 测试显示「可用」。
+  //   实测:localhost:7890(容器内 ECONNREFUSED)也返回 ok:true、ms:1、bytes:62841。
+  const opts = { timeout: 15000, cookie, cache: false }
   if (proxy) opts.proxy = proxy
   try {
     const res = await ehLogin.request(testUrl, opts)
@@ -4585,7 +4590,29 @@ ipcMain.handle('test-proxy', async (event, arg) => {
       proxy: proxy || '(未设置,直连)'
     }
   } catch (e) {
-    return { ok: false, status: 0, ms: Date.now() - started, error: String((e && e.message) || e), proxy: proxy || '(未设置,直连)' }
+    // Node 18 的 happy-eyeballs 会把「IPv6+IPv4 都连不上」包成 AggregateError,
+    // e.message 只有 "AggregateError" 三个字(界面上完全看不出原因),要扒出子错误的 code。
+    const errDetail = (() => {
+      if (!e) return ''
+      if (e.code) return String(e.code)
+      const list = Array.isArray(e.errors) ? e.errors : []
+      const codes = [...new Set(list.map(x => x && x.code).filter(Boolean))]
+      if (codes.length) return codes.join('/')
+      return String(e.message || e)
+    })()
+    // 网页版跑在 Docker 里:localhost / 127.0.0.1 指的是**容器自己**,不是 NAS 宿主机。
+    // 这是最容易踩的坑(宿主机上 mihomo 明明在 0.0.0.0:7890 监听,容器里却 ECONNREFUSED),
+    // 失败时直接把正确写法给出来,别只丢一句 ECONNREFUSED。
+    let hint = ''
+    if (WEB_MODE && proxy) {
+      try {
+        const host = new URL(ehLogin.normalizeProxyUrl(proxy)).hostname
+        if (/^(localhost|127\.0\.0\.1|::1|\[::1\])$/i.test(host)) {
+          hint = '容器里的 localhost 是容器自己。代理在 NAS 上就填 NAS 的局域网 IP(如 http://192.168.1.10:7890)'
+        }
+      } catch (err) { /* 代理地址本身不合法:交给上面的 error 文案 */ }
+    }
+    return { ok: false, status: 0, ms: Date.now() - started, error: errDetail, proxy: proxy || '(未设置,直连)', hint }
   }
 })
 
