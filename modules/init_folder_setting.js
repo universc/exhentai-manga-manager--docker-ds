@@ -331,7 +331,10 @@ const prepareSetting = () => {
     // 用户勾上又没写进去时行为会飘。统一在读取时补齐。
     const laterDefaults = {
       archiveExtractOnMove: false,
-      archiveExtractKeepSource: true
+      archiveExtractKeepSource: true,
+      // 「重新下载」前的确认框:默认**不弹**(用户要求:设置项「取消重新下载的提示」默认启用)。
+      // 老设置文件里没有这个键 → 必须补 true,否则读成 undefined 会把确认框又弹回来。
+      downloadSkipRestartConfirm: true
     }
     for (const [k, v] of Object.entries(laterDefaults)) {
       if (setting[k] === undefined) setting[k] = v

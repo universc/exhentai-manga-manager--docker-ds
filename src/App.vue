@@ -5801,7 +5801,9 @@ export default defineComponent({
         items.push({
           id: 'src-hh',
           label: this.$t('m.downloadSourceHH'),
-          divided: true,
+          // 只要上边那条分隔线(divided:true 会**上下都画**,最后一项就会在菜单底部
+          // 多出一条线 + 一段空白 —— 用户截图里那块空白就是它)
+          divided: 'up',
           onClick: () => this.openHhForTask(task)
         })
       }
@@ -5903,15 +5905,19 @@ export default defineComponent({
         srcLabel = this.wnacgModeLabel(opts.mode)
       }
       const switching = !!srcLabel
-      try {
-        await ElMessageBox.confirm(
-          switching
-            ? this.$t('m.downloadSwitchSourceConfirm', { src: srcLabel })
-            : this.$t('m.downloadRestartConfirm'),
-          switching ? this.$t('m.downloadSwitchSource') : this.$t('m.previewRedownloadAll'),
-          { type: 'warning' }
-        )
-      } catch (err) { return }
+      // 设置里「取消重新下载的提示」默认启用:开启时直接重下,不弹确认框。
+      // 只有用户主动关掉这个开关(改成 false)才确认 —— 老设置文件读出来是 undefined 时按默认(true)走。
+      if (this.setting && this.setting.downloadSkipRestartConfirm === false) {
+        try {
+          await ElMessageBox.confirm(
+            switching
+              ? this.$t('m.downloadSwitchSourceConfirm', { src: srcLabel })
+              : this.$t('m.downloadRestartConfirm'),
+            switching ? this.$t('m.downloadSwitchSource') : this.$t('m.previewRedownloadAll'),
+            { type: 'warning' }
+          )
+        } catch (err) { return }
+      }
       let r = null
       try {
         // 绅士漫画任务的「重下」走自己的通道(会先删掉已下好的那一件,再从头下)

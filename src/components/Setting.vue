@@ -1400,6 +1400,15 @@
                                   </div>
                                 </div>
                                 <div class="setting-hint">{{$t('m.downloadUseDefaultHint')}}</div>
+                                <!-- 重新下载的确认框:默认「取消提示」(点下去直接重下) -->
+                                <div class="download-subsection-title">{{$t('m.downloadRestartTitle')}}</div>
+                                <div class="theme-row theme-row-wide">
+                                  <span class="theme-label">{{$t('m.downloadSkipRestartConfirm')}}</span>
+                                  <div class="theme-value">
+                                    <el-switch v-model="setting.downloadSkipRestartConfirm" @change="saveSetting" />
+                                  </div>
+                                </div>
+                                <div class="setting-hint">{{$t('m.downloadSkipRestartConfirmHint')}}</div>
                                 <!-- 失败任务自动重试(主进程里定时跑,关掉网页也会继续) -->
                                 <div class="download-subsection-title">{{$t('m.downloadRetryTitle')}}</div>
                                 <div class="theme-row theme-row-wide">
