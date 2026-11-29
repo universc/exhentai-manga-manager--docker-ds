@@ -407,6 +407,24 @@ export const fetchGalleryThumbsPage = async ({ url, page = 1, host = EH_HOST, fe
   }
 }
 
+// 合并两批缩略图:primary 优先(通常是详情页刚给的首批),extra 里「没出现过」的追加在后面。
+// 缩略图挂在 book 上是**共享状态**:详细界面和侧边详情都会往同一本书上写。
+// 任何一边都不能整体替换 —— 否则另一边已经拉到的分页会被抹掉,
+// 之后又从第 1 页重拉、全是重复,「无进展就停」把网格钉死在首屏。
+export const mergeThumbLists = (primary, extra) => {
+  const out = []
+  const seen = new Set()
+  const push = (th) => {
+    const key = th && th.href
+    if (!key || seen.has(key)) return
+    seen.add(key)
+    out.push(th)
+  }
+  ;(Array.isArray(primary) ? primary : []).forEach(push)
+  ;(Array.isArray(extra) ? extra : []).forEach(push)
+  return out
+}
+
 // 把详情页解析结果合并进卡片对象(详情界面要用:日文标题 / 上传者 / 时间 / 大小 / 页预览)
 export const mergeDetailIntoBook = (book, detail) => {
   if (!book || !detail) return book
@@ -425,6 +443,15 @@ export const mergeDetailIntoBook = (book, detail) => {
     size: detail.size || '',
     language: detail.language || '',
     thumbnails: detail.thumbnails || [],
+    // ★ 缩略图必须带「归属 id」:详细界面读缓存前会校验 thumbsOwnerId === book.id
+    //   (绅士漫画的 mergeWnacgDetail 早就这么做了,这里以前漏了)。
+    //   漏掉的后果有两个:
+    //     ① 侧栏合并过的书,弹窗永远不认这份缓存 → 每次都重新拉一遍详情;
+    //     ② 竞态把 A 的缩略图写进 B 时,归属字段还是上一本留下的旧值,
+    //        校验恰好通过 → 脏缩略图被当成「本书合法缓存」显示出来。
+    thumbsOwnerId: (detail.thumbnails && detail.thumbnails.length)
+      ? ((book && book.id) || '')
+      : (book.thumbsOwnerId || ''),
     // H@H 归档页(详情页底部 Archive Download 的链接)
     archivePageUrl: detail.archivePageUrl || book.archivePageUrl || ''
   }

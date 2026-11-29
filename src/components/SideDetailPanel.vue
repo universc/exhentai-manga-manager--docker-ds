@@ -355,12 +355,19 @@
             v-for="(it, i) in previewItems"
             :key="'p' + i"
             class="detail-preview-item"
-            :class="{ 'is-sprite': !!it.sprite }"
+            :class="{ 'is-sprite': !!it.sprite, 'is-sprite-failed': it.sprite && spriteStatusOf(it.sprite) === 'failed' }"
             :style="it.sprite ? spriteBoxStyle(it.sprite) : null"
             @click="emit('read', book, it.pageIndex != null ? it.pageIndex : i)"
             @contextmenu.prevent="onImageContextMenu($event, it, it.pageIndex != null ? it.pageIndex : i)"
           >
-            <div v-if="it.sprite" class="detail-preview-sprite" :style="it.sprite" />
+            <!-- 雪碧图切片:预载成功才赋背景,失败时右下角给 ↻ 重试 -->
+            <div v-if="it.sprite" class="detail-preview-sprite" :style="paintSprite(it.sprite)" />
+            <span
+              v-if="it.sprite && spriteStatusOf(it.sprite) === 'failed'"
+              class="preview-sprite-retry"
+              :title="$t('m.loadMoreFailedRetry')"
+              @click.stop="retrySprite(it.sprite)"
+            >&#8635;</span>
             <!-- GIF 超过 5 张时:默认显示静态首帧(thumb),鼠标移上去才换成动图(见 displaySrc)。
                  displaySrc 保证只要这一页有路径就返回非空地址 —— 不再出现「纯白空格子」。 -->
             <img
@@ -411,7 +418,8 @@ import { MdAttach, MdSearch } from '@vicons/ionicons4'
 import { MdRefresh } from '@vicons/ionicons4'
 import { storeToRefs } from 'pinia'
 import { useAppStore } from '../pinia.js'
-import { parseGalleryDetail, mergeDetailIntoBook, ehImageSrc, fetchGalleryThumbsPage } from '../ehOnline.js'
+import { parseGalleryDetail, mergeDetailIntoBook, mergeThumbLists, ehImageSrc, fetchGalleryThumbsPage } from '../ehOnline.js'
+import { prepareSprite, paintSprite, spriteStatusOf, retrySprite, spritePending } from '../ehSprite.js'
 import { isWnacgUrl, parseWnacgDetail, mergeWnacgDetail, collectWnacgThumbs, wnacgHtmlLooksBroken, wnacgIsDeletedPage, parseWnacgFavDialog, wnacgAidOf, parseWnacgComments, parseWnacgChapterCover, wnacgImageSrc } from '../wnacgOnline.js'
 import SeriesDownloadPicker from './SeriesDownloadPicker.vue'
 import { catDisplayName, toAssetUrl, bookImgSrc, tagDisplayName, tagColorOf, tagCatRank, galleryCategoryName, categoryDisplayName, sortContextMenuItems, isContextMenuItemEnabled, resolveCatKey } from '../utils.js'
@@ -483,6 +491,14 @@ const hidePageNumber = computed(() => !!(setting.value && setting.value.hidePage
 const { t } = useI18n()
 
 const detailLoading = ref(false)
+// ★ loading 只用来显示,不能再当「跨书互斥锁」:
+//   以前 detailLoading 既是 loading 状态、又被 `if (detailLoading) return` 拿来做互斥,
+//   于是「A 的详情还在飞 → 点 B」时,B 的请求被这把锁挡在门外,
+//   等 A 的回包回来又写进 B —— 用户看到的就是「切了但没换」。
+//   现在:detailLoadingId 记录「这次 loading 属于哪本书」,同一本才拦,换书一律放行;
+//   detailReqId 是第几次请求,await 回来发现不是自己就直接丢弃。
+let detailReqId = 0
+const detailLoadingId = ref('')
 // 网页版只读账户:下载按钮不显示(服务端也会拦)
 const viewerRole = computed(() => {
   const auth = window.__AUTH__ || {}
@@ -509,9 +525,15 @@ const warnEhFailed = async () => {
   return msg
 }
 const comments = ref([])
+// 评论的「请求归属」:和详情同一个问题 —— await 回来时书可能已经换了。
+// 以前 comments.value = list 是无条件覆盖,切书后上一本的评论会直接占住新书的评论区。
+let commentsReqId = 0
 const loadComments = async (b) => {
+  if (!b || !b.online || !b.url) { comments.value = []; return }
+  const myReq = ++commentsReqId
+  const myId = String(b.id || '')
+  const stillMine = () => myReq === commentsReqId && String((book.value && book.value.id) || '') === myId
   comments.value = []
-  if (!b || !b.online || !b.url) return
   // 绅士漫画:评论在独立页 /comment-index-aid-<aid>.html(阅读器右下角「評論」按钮的地址),
   // 服务端能直接抓到完整列表 —— 解析成 EH 评论卡的形状(作者/时间/正文/赞数,楼中楼拍平)。
   // 只带 wnacg 自己的 Cookie,绝不把 EH 的登录凭据发过去。
@@ -522,10 +544,12 @@ const loadComments = async (b) => {
       const host = String(b.url).replace(/^https?:\/\//i, '').split('/')[0]
       const html = await ipcRenderer.invoke('get-ex-webpage', {
         url: 'https://' + host + '/comment-index-aid-' + aid + '.html',
-        cookie: String(setting.value.wnacgCookie || '')
+        cookie: String(setting.value.wnacgCookie || ''),
+        groupId: 'wnacg-side-comments'
       })
+      if (!stillMine()) return
       comments.value = parseWnacgComments(html || '')
-    } catch (e) { comments.value = [] }
+    } catch (e) { if (stillMine()) comments.value = [] }
     return
   }
   // ⚠ 这里原本有一个 `setting.showComment === false` 的提前返回 ——
@@ -536,7 +560,8 @@ const loadComments = async (b) => {
     const cookie = ['igneous', 'ipb_pass_hash', 'ipb_member_id', 'star']
       .map(k => k + '=' + (setting.value[k] || ''))
       .join('; ')
-    const html = await ipcRenderer.invoke('get-ex-webpage', { url: b.url, cookie })
+    const html = await ipcRenderer.invoke('get-ex-webpage', { url: b.url, cookie, groupId: 'eh-side-comments' })
+    if (!stillMine()) return
     // ★主进程失败时返回 null(B 线):parseFromString(null) 只会得到空列表,
     //   看起来就是「这本没有评论」—— 必须把原因说出来(见 eh-webpage-last-error)。
     if (!html) {
@@ -601,7 +626,7 @@ const loadComments = async (b) => {
       list.push({ id: cid || (i + '-' + author), author, userId, score, scoreDetails, content, contentRich, time, lastEditTime, fromMe })
     })
     comments.value = list
-  } catch (e) { comments.value = [] }
+  } catch (e) { if (stillMine()) comments.value = [] }
 }
 // 链接占位符:用不可见控制字符分隔(避免与正文冲突)。
 // ⚠ 用 String.fromCharCode 生成,不要直接写 \u0001 字面量 —— 那会在源码里变成裸控制字符,
@@ -869,13 +894,19 @@ const spriteStyleOf = (th) => {
   const referer = isWnacgUrl((book.value && book.value.url) || '')
     ? (th.href || th.pageUrl || '')
     : ((book.value && book.value.url) || '')
-  return {
-    backgroundImage: 'url(' + ehImageSrc(th.thumb, '', referer) + ')',
+  // ★ 不再直接塞 background-image:交给 ehSprite.js 的预载状态机
+  //   (预载成功才画、失败自动改走代理、仍失败给占位 + ↻ 重试)。
+  //   <div> 没有 error 事件,以前一次 403 就是整片永久空白。
+  const s = {
+    raw: th.thumb || '',
+    referer,
     '--ox': String(th.offsetX || 0),
     '--tw': String(w),
     '--th': String(h),
     '--sw': String(sw)
   }
+  s.key = prepareSprite(s)
+  return s
 }
 // ---------- 在线书预览 ----------
 // 关键:previewItems **派生自** bookDetail.thumbnails,而不是只认自己那次的分页回调。
@@ -918,22 +949,26 @@ const ensureOnlineThumbs = async () => {
   if (!want && th.length >= 20 && onlineThumbsToken > 0) return 0
   onlineThumbsRunning = true
   const token = ++onlineThumbsToken
+  // ★ token 之外还要认「哪本书」:token 只能证明「是本轮」,
+  //   万一 book 对象被换成了同一 id 的另一个实例(列表重建),只判 token 会写错对象。
+  const myId = String(b.id || '')
+  const stillMine = () => token === onlineThumbsToken && String((book.value && book.value.id) || '') === myId
   const host = String(b.url || '').replace(/^https?:\/\//i, '').split('/')[0]
   const cookie = ['igneous', 'ipb_pass_hash', 'ipb_member_id', 'star'].map(k => k + '=' + (setting.value[k] || '')).join('; ')
   if (isWnacgUrl(b.url)) {
     try {
       await collectWnacgThumbs({
         first: th, nextUrl: b.thumbsNextUrl || '', pageCount: want, host,
-        fetchHtml: (u) => ipcRenderer.invoke('get-ex-webpage', { url: u, cookie: String(setting.value.wnacgCookie || '') }),
-        shouldStop: () => token !== onlineThumbsToken,
+        fetchHtml: (u) => ipcRenderer.invoke('get-ex-webpage', { url: u, cookie: String(setting.value.wnacgCookie || ''), groupId: 'wnacg-side-thumbs' }),
+        shouldStop: () => !stillMine(),
         onUpdate: (thumbs) => {
-          if (token !== onlineThumbsToken) return
+          if (!stillMine()) return
           b.thumbnails = thumbs
           syncOnlinePreview()
         }
       })
     } catch (e) { /* 某一页拉不到就算了 */ } finally {
-      if (token === onlineThumbsToken) onlineThumbsRunning = false
+      if (stillMine()) onlineThumbsRunning = false
     }
     return 0
   }
@@ -948,9 +983,9 @@ const ensureOnlineThumbs = async () => {
     for (let attempt = 0; attempt < 2; attempt += 1) {
       const more = await fetchGalleryThumbsPage({
         url: b.url, page, host,
-        fetchHtml: (u) => ipcRenderer.invoke('get-ex-webpage', { url: u, cookie })
+        fetchHtml: (u) => ipcRenderer.invoke('get-ex-webpage', { url: u, cookie, groupId: 'eh-side-thumbs' })
       })
-      if (token !== onlineThumbsToken) return 0
+      if (!stillMine()) return 0
       // 游标只随「真正发出的请求」前进(与详细弹窗共用同一条:谁拉过,另一边就从下一页开始)。
       // 用 Math.max:两个入口可能并发,旧请求的响应后到时不能把游标写回去(否则重拉已看过的页)
       b.thumbPageCursor = Math.max(Number(b.thumbPageCursor) || 1, page + 1)
@@ -971,7 +1006,7 @@ const ensureOnlineThumbs = async () => {
       if (want && (b.thumbnails || []).length >= want) break
     }
   } catch (e) { /* 某一页拉不到就算了,已显示的先留着 */ } finally {
-    if (token === onlineThumbsToken) onlineThumbsRunning = false
+    if (stillMine()) onlineThumbsRunning = false
   }
   return added
 }
@@ -1160,7 +1195,7 @@ const loadChapterCovers = async (chapters) => {
         const c = queue.shift()
         if (!c) return
         try {
-          const html = await ipcRenderer.invoke('get-ex-webpage', { url: c.url, cookie: String(setting.value.wnacgCookie || '') })
+          const html = await ipcRenderer.invoke('get-ex-webpage', { url: c.url, cookie: String(setting.value.wnacgCookie || ''), groupId: 'wnacg-side-covers' })
           const cover = parseWnacgChapterCover(html || '', String(c.url).replace(/^https?:\/\//i, '').split('/')[0])
           if (cover) chapterCovers.value = { ...chapterCovers.value, [c.chid]: cover }
         } catch (e) { /* 单话失败不影响其它 */ }
@@ -1704,18 +1739,47 @@ watch(() => [props.visible, book.value.id, book.value.online], async () => {
   await loadComments(b)
 })
 
-watch(() => book.value.id, async (id) => {
-  const b = book.value
-  if (!props.visible) return
+// 侧栏这几条链路的所有请求组名:与详细弹窗的 'eh-detail' / 'eh-thumbs' **刻意分开**,
+// 否则弹窗切书时会把侧栏正在等的请求一起 abort(反之亦然)。
+const SIDE_GROUPS = ['eh-side-detail', 'wnacg-side-detail', 'eh-side-thumbs', 'wnacg-side-thumbs', 'eh-side-comments', 'wnacg-side-comments', 'wnacg-side-covers']
+const cancelReq = (g) => {
+  try {
+    const p = ipcRenderer.invoke('cancel-ex-webpage', { groupId: g })
+    if (p && p.catch) p.catch(() => {})
+  } catch (e) { /* 忽略 */ }
+}
+const cancelSideGroups = () => { for (const g of SIDE_GROUPS) cancelReq(g) }
+
+// 这一轮预览是「哪本书」的状态:面板用 v-show 隐藏,组件实例不销毁,
+// 所以必须自己记,才能发现「藏起来的时候 book 被别处换掉了」。
+let previewBookId = ''
+
+// 作废所有在飞请求:令牌全部 +1(回调一律失效)+ 让主进程 abort 连接。
+// ⚠ 必须把 loading 一起复位:被取消的那次请求 finally 里 stillMine() 已经是 false,
+//   不会再把 detailLoading 清掉 —— 忘了这一步,spinner 会一直转。
+const abortInFlight = () => {
   previewToken++
+  onlineThumbsToken++
+  onlineThumbsRunning = false
+  detailReqId++
+  detailLoading.value = false
+  detailLoadingId.value = ''
+  // 本地书的加载标记同理:被取消那次的 finally 也认 token,不清就会一直挂在「加载中」
+  previewLoading.value = false
+  cancelSideGroups()
+}
+
+const resetPreviewState = () => {
+  abortInFlight()
   previewItems.value = []
   previewError.value = ''
   previewTotal.value = 0
   previewAutoLimit.value = PREVIEW_AUTO
-  onlineThumbsToken++
-  onlineThumbsRunning = false
   hoveredGif.value = null
-  if (!id || !b || !b.id) return
+}
+
+const loadForBook = async (b) => {
+  if (!b || !b.id) return
   // 合集:没有页图、没有评论 —— 直接收尾,别去读那个「逗号拼起来的假路径」
   // (以前会走 loadLocalPreview,拿到不存在的路径后侧栏永远停在「加载失败」)。
   if (b.isCollection) {
@@ -1735,29 +1799,81 @@ watch(() => book.value.id, async (id) => {
     return
   }
   // 在线书:thumbnails 被别人(详细界面/详情刷新)补了页,侧栏也跟着同步
-  syncOnlinePreview()
   if ((b.thumbnails || []).length) {
     syncOnlinePreview()
-    // 缩略图也是分页的(每页 20 张):后台继续把后面的补进来
-    ensureOnlineThumbs()
+    // 缩略图也是分页的(每页 20 张):后台继续把后面的补进来。
+    // ★ 首屏那张雪碧图还在预载时先让一让(A2):首屏 20 格是 ≈200KB 的大图,
+    //   立刻发下一页请求会跟它抢同一条代理连接,尾页小图反而先画出来。
+    //   等 900ms 再补分页,失败/超时都不影响 —— ensureOnlineThumbs 自己会判重。
+    const head = previewItems.value[0]
+    if (head && head.sprite && spritePending(head.sprite, 800)) {
+      setTimeout(() => {
+        const cur = book.value
+        if (cur && String(cur.id || '') === String(b.id || '')) ensureOnlineThumbs()
+      }, 900)
+    } else {
+      ensureOnlineThumbs()
+    }
     return
   }
-  if (b.uploader || detailLoading.value) return
+  if (b.uploader) return
+  if (detailLoadingId.value && detailLoadingId.value === String(b.id)) return
   await refreshDetail()
+}
+
+// 面板收起:作废令牌 + 掐掉在飞请求(C1)。v-show 不会卸载组件,不主动停就一直跑。
+watch(() => props.visible, (v) => {
+  if (!v) {
+    // 收起面板:不停请求的话,它会继续跑完、继续发缩略图分页(v-show 不卸载组件)
+    abortInFlight()
+    return
+  }
+  // 面板展开:如果藏起来这段时间里 book 被别处换过(id 变化那条 watch 因为 !visible 提前返回了),
+  // 预览格还停在上一本 —— 这里补一次完整重置 + 加载(D4)。
+  const b = book.value
+  if (!b || !b.id) return
+  if (previewBookId !== String(b.id)) {
+    resetPreviewState()
+    previewBookId = String(b.id)
+    loadForBook(b)
+    return
+  }
+  // 还是同一本:刚才收起时把在飞的请求掐了,如果连第一格都还没有,接着把它拉回来
+  if (!previewItems.value.length && !previewLoading.value) loadForBook(b)
+})
+
+watch(() => book.value.id, (id) => {
+  const b = book.value
+  if (!props.visible) return
+  resetPreviewState()
+  previewBookId = String(b.id || '')
+  if (!id || !b || !b.id) return
+  loadForBook(b)
 })
 
 const refreshDetail = async () => {
   const b = book.value
   if (!b || !b.online || !b.url) return
+  // ★ 请求归属(B1):进函数领「第几次请求 + 哪本书」,每个 await 之后都确认还是自己。
+  //   以前这里 await 之后直接 Object.assign(bookDetail.value, …)—— 切书后
+  //   bookDetail 已经指向新书,上一本的详情包就写进了新书(串书/串图),
+  //   而且写的是书架数组里的同一个对象,脏数据会一直挂着。
+  //   口径与详细界面(BookDetailDialog 的 stillMine)保持一致。
+  const myReq = ++detailReqId
+  const myId = String(b.id || '')
+  const stillMine = () => myReq === detailReqId && String((book.value && book.value.id) || '') === myId
+  detailLoadingId.value = myId
   detailLoading.value = true
   // 紳士漫畫:详情页一套独立字段(分类/页数/标签/简介/全页缩略图)
   if (isWnacgUrl(b.url)) {
     try {
       const host = String(b.url).replace(/^https?:\/\//i, '').split('/')[0]
-      let html = await ipcRenderer.invoke('get-ex-webpage', { url: b.url, cookie: String(setting.value.wnacgCookie || '') })
+      let html = await ipcRenderer.invoke('get-ex-webpage', { url: b.url, cookie: String(setting.value.wnacgCookie || ''), groupId: 'wnacg-side-detail' })
+      if (!stillMine()) return
       // Cookie 失效时站点回一个没正文的壳页:匿名重试一次(详情页游客也能看)
       if (html && wnacgHtmlLooksBroken(html)) {
-        html = await ipcRenderer.invoke('get-ex-webpage', { url: b.url, cookie: '' })
+        html = await ipcRenderer.invoke('get-ex-webpage', { url: b.url, cookie: '', groupId: 'wnacg-side-detail' })
+        if (!stillMine()) return
       }
       // 作品已被站点删除:匿名重试也是同一句「漫畫不存在」,直接说明
       if (html && wnacgIsDeletedPage(html)) {
@@ -1766,7 +1882,10 @@ const refreshDetail = async () => {
       }
       const detail = html ? parseWnacgDetail(html, host) : null
       if (detail && detail.ok) {
+        const prevThumbs = (bookDetail.value && bookDetail.value.thumbnails) || []
         Object.assign(bookDetail.value, mergeWnacgDetail(bookDetail.value, detail))
+        // 缩略图是共享状态:详情页给的首批优先,已有的往后接,别整体替换(D2)
+        bookDetail.value.thumbnails = mergeThumbLists(detail.thumbnails || [], prevThumbs)
         // 收藏状态:站点不在详情页给收藏数,唯一能回答「收了没」的是「加入書架」弹窗 ——
         // 已收藏回「你已經收藏過了」,没收藏回表单。探一次(1KB 小请求),
         // 结果写回 book 和 bookDetail:收藏格有值,列表卡片的星标也跟着点亮/熄灭。
@@ -1776,8 +1895,10 @@ const refreshDetail = async () => {
             if (aid && String(setting.value.wnacgCookie || '')) {
               const dlgHtml = await ipcRenderer.invoke('get-ex-webpage', {
                 url: 'https://' + host + '/users-addfav-id-' + aid + '.html',
-                cookie: String(setting.value.wnacgCookie || '')
+                cookie: String(setting.value.wnacgCookie || ''),
+                groupId: 'wnacg-side-detail'
               })
+              if (!stillMine()) return
               const dlg = parseWnacgFavDialog(dlgHtml || '', host)
               // 只有「认得出」的回应才算数(登录框=未登录拿不到;壳页=作品已删,别乱说)
               if (dlg.needLogin || dlg.already || dlg.removeUrl || dlg.form) {
@@ -1792,6 +1913,7 @@ const refreshDetail = async () => {
             }
           } catch (e) { /* 探不到就保持原样 */ }
         }
+        if (!stillMine()) return
         if ((detail.thumbnails || []).length) {
           syncOnlinePreview()
           ensureOnlineThumbs()
@@ -1800,9 +1922,12 @@ const refreshDetail = async () => {
         ElMessage.warning(t('m.wnacgFailed'))
       }
     } catch (e) {
-      ElMessage.warning(t('m.wnacgFailed'))
+      if (stillMine()) ElMessage.warning(t('m.wnacgFailed'))
     } finally {
-      detailLoading.value = false
+      if (stillMine()) {
+        detailLoading.value = false
+        detailLoadingId.value = ''
+      }
     }
     return
   }
@@ -1811,10 +1936,18 @@ const refreshDetail = async () => {
       .map(k => k + '=' + (setting.value[k] || ''))
       .join('; ')
     const host = String(b.url).replace(/^https?:\/\//i, '').split('/')[0] || 'e-hentai.org'
-    const html = await ipcRenderer.invoke('get-ex-webpage', { url: b.url, cookie })
+    const html = await ipcRenderer.invoke('get-ex-webpage', { url: b.url, cookie, groupId: 'eh-side-detail' })
+    if (!stillMine()) return
     const detail = parseGalleryDetail(html, host)
     if (detail.ok) {
+      const prevThumbs = (bookDetail.value && bookDetail.value.thumbnails) || []
       Object.assign(bookDetail.value, mergeDetailIntoBook(bookDetail.value, detail))
+      // 缩略图合并 + 游标:详情页给的是 ?p=1 那一批,所以从第 2 页续拉;
+      // 但绝不能把游标写回 1,否则侧栏/弹窗已经翻过的页会被重拉一遍(D2/A7)。
+      if ((detail.thumbnails || []).length) {
+        bookDetail.value.thumbnails = mergeThumbLists(detail.thumbnails || [], prevThumbs)
+        bookDetail.value.thumbPageCursor = Math.max(2, Number(bookDetail.value.thumbPageCursor) || 0)
+      }
       // 详情页的雪碧缩略图 → 侧栏预览(走统一入口:增量追加 + 去重,避免与 watch 重复写入)
       if ((detail.thumbnails || []).length) syncOnlinePreview()
     } else {
@@ -1823,9 +1956,12 @@ const refreshDetail = async () => {
       else ElMessage.warning(t('m.ehOnlineFailed'))
     }
   } catch (e) {
-    ElMessage.warning(t('m.ehOnlineFailed'))
+    if (stillMine()) ElMessage.warning(t('m.ehOnlineFailed'))
   } finally {
-    detailLoading.value = false
+    if (stillMine()) {
+      detailLoading.value = false
+      detailLoadingId.value = ''
+    }
   }
 }
 
@@ -2064,6 +2200,32 @@ const startResize = (e) => {
   .detail-preview-item.is-sprite
     aspect-ratio: auto
     height: calc(var(--cell) * var(--th, 1.4) / var(--tw, 1))
+    // ★ 离屏占位要和真实高度同比例:基础规则是 4/3(1.333),雪碧图格子是
+    //   cell × th/tw(200×300 就是 1.5)—— 差 12.5%,滚到底时滚动条长度会跳。
+    //   --th/--tw 只绑在雪碧图格子上,所以只能写在 .is-sprite 里。
+    contain-intrinsic-size: auto calc(var(--cell, 150px) * var(--th, 1.4) / var(--tw, 1))
+  // 彻底加载失败(直连+代理都没成):浅灰底 + 右下角 ↻,别留看不懂的空白
+  .detail-preview-item.is-sprite-failed
+    background: var(--el-fill-color-lighter, rgba(0, 0, 0, .04))
+  .preview-sprite-retry
+    position: absolute
+    right: 3px
+    bottom: 3px
+    z-index: 3
+    display: flex
+    align-items: center
+    justify-content: center
+    width: 16px
+    height: 16px
+    border-radius: 50%
+    background: rgba(0, 0, 0, .45)
+    color: #fff
+    font-size: 11px
+    line-height: 1
+    cursor: pointer
+    user-select: none
+    &:hover
+      background: rgba(0, 0, 0, .65)
   .detail-preview-sprite
     position: absolute
     top: 0

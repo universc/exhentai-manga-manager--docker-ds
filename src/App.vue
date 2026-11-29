@@ -748,6 +748,7 @@ import DownloadPanel from './components/DownloadPanel.vue'
 import DownloadDialog from './components/DownloadDialog.vue'
 import LibraryFolderPicker from './components/LibraryFolderPicker.vue'
 import { EH_ONLINE_ID, hasEhCookies, ehHost, ehListUrl, parseGalleryList, parseGalleryDetail, galleryToBook, ehImageSrc, EX_HOST, EH_HOST } from './ehOnline.js'
+import { prepareSprite } from './ehSprite.js'
 import { WNACG_ONLINE_ID, WNACG_SECTIONS, wnacgHost, wnacgSectionUrl, parseWnacgList, wnacgToBook, isWnacgUrl,
   parseWnacgShelf, parseWnacgFavDialog, wnacgAidOf, findWnacgFavDel, extractWnacgAdSlot, wnacgImageSrc, WNACG_RANK_SECTIONS, WNACG_RANK_PERIODS, WNACG_CATE_BADGE, wnacgIsRankSection, extractWnacgFavClasses, wnacgHtmlLooksBroken, wnacgParentCategory, wnacgIsSeriesCategory, parseWnacgChapterCover, parseWnacgDetail } from './wnacgOnline.js'
 import { loadEhFilter, saveEhFilter, ehFilterActive as ehFilterIsActive, ehFilterMatch, ehFilterParams, normalizeEhFilter, overlayGlobalBlacklist } from './ehFilter.js'
@@ -1866,6 +1867,19 @@ export default defineComponent({
     ipcRenderer.on('eh-download-cleared', () => this.clearDownloadRecordsLocal())
     // 单页重下的结果(网页版/远程模式走 SSE,桌面版走 webContents.send)
     ipcRenderer.on('eh-download-page-result', (event, res) => this.onPageRedownloadResult(res))
+    // ★ 详情页「首图预热」:主进程边收 HTML 边扫 #gdt,命中第一张雪碧图就把地址推过来。
+    //   以前主进程一直在发这个事件(index.js 的 get-ex-webpage),但渲染进程**没人监听**,
+    //   等于白写:首图请求要等「HTML 收完 → 解析 → Vue 渲染 → 布局」才开始,
+    //   比站点自己晚一整趟页面下载(实测:命中 10ms / 全文 316ms)。
+    //   这里收到就立刻按同一口径预载(referer 必须和 spriteStyleOf 一致,否则是两条缓存)。
+    if (!this._onEhEarlyThumb) {
+      this._onEhEarlyThumb = (_e, payload) => {
+        const thumb = payload && payload.thumb
+        if (!thumb) return
+        prepareSprite({ raw: thumb, referer: String((payload && payload.pageUrl) || '') })
+      }
+      ipcRenderer.on('eh-early-thumb', this._onEhEarlyThumb)
+    }
     // SSE 断线重连:断线期间的事件补不回来,重连后必须把任务记录整体拉一次,
     // 否则面板会永远停在断线前的进度(看起来就是「通知堵住了」)
     this._onSseResync = () => {

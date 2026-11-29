@@ -465,12 +465,20 @@
                 v-for="(it, i) in previewItems"
                 :key="i"
                 class="book-preview-item"
-                :class="{ 'is-sprite': !!it.sprite }"
+                :class="{ 'is-sprite': !!it.sprite, 'is-sprite-failed': it.sprite && spriteStatusOf(it.sprite) === 'failed' }"
                 :style="it.sprite ? spriteBoxStyle(it.sprite) : null"
                 @click="readFromPreview(it.pageIndex != null ? it.pageIndex : i)"
                 @contextmenu.prevent="onImageContextMenu($event, it, i)"
               >
-                <div v-if="it.sprite" class="book-preview-sprite" :style="it.sprite" />
+                <!-- 雪碧图切片:背景图由 ehSprite.js 预载成功后才赋上(失败会自动改走代理),
+                     失败时格子右下角给一个 ↻,点一下重试,不再「一次 403 就永久空白」 -->
+                <div v-if="it.sprite" class="book-preview-sprite" :style="paintSprite(it.sprite)" />
+                <span
+                  v-if="it.sprite && spriteStatusOf(it.sprite) === 'failed'"
+                  class="preview-sprite-retry"
+                  :title="$t('m.loadMoreFailedRetry')"
+                  @click.stop="retrySprite(it.sprite)"
+                >&#8635;</span>
                 <!-- GIF 超过 5 张时:默认显示静态首帧(thumb),鼠标移上去才换成动图(见 displaySrc)。
                      displaySrc 保证只要这一页有路径就返回非空地址 —— 不会再出现「纯白空格子」 -->
                 <img
@@ -565,7 +573,8 @@ import { storeToRefs } from 'pinia'
 import { useAppStore } from '../pinia.js'
 import { isContextMenuItemEnabled, sortContextMenuItems, ensureBookCover, retryBookCover, bookImgSrc, catDisplayName, getDisplayTagName, resolveCatKey, tagDisplayName, tagColorOf, tagCatRank, galleryCategoryName, categoryDisplayName, compareCollectionBooks } from '../utils.js'
 import  { insertLocalReadRecord, toAssetUrl } from '../utils.js'
-import { parseGalleryDetail, mergeDetailIntoBook, ehImageSrc, fetchGalleryThumbsPage } from '../ehOnline.js'
+import { parseGalleryDetail, mergeDetailIntoBook, mergeThumbLists, ehImageSrc, fetchGalleryThumbsPage } from '../ehOnline.js'
+import { prepareSprite, paintSprite, spriteStatusOf, retrySprite, spritePending, spriteSettledTick } from '../ehSprite.js'
 import { isWnacgUrl, parseWnacgDetail, mergeWnacgDetail, collectWnacgThumbs, wnacgHtmlLooksBroken, wnacgIsDeletedPage, parseWnacgFavDialog, wnacgAidOf, parseWnacgComments, parseWnacgChapterCover, wnacgImageSrc } from '../wnacgOnline.js'
 import { addTagToBlacklist, setBlacklistEnabled, EH_FILTER_CATEGORIES } from '../ehFilter.js'
 
@@ -1181,13 +1190,19 @@ const spriteStyleOf = (th) => {
   //   会各存一份、各下载一次。wnacg 每页是独立缩略图,保持原来的「不带 referer」不变。
   const galleryUrl = (bookDetail.value && bookDetail.value.url) || ''
   const referer = isWnacgUrl(galleryUrl) ? '' : galleryUrl
-  return {
-    backgroundImage: `url(${ehImageSrc(th.thumb, '', referer)})`,
+  // ★ 这里只记「原图地址 + referer」和切片尺寸,不再直接塞 background-image:
+  //   真正上背景交给 ehSprite.js 的预载状态机(预载成功才画,失败可重试/自动改走代理)。
+  //   以前 background-image 直接在模板里,<div> 没有 error 事件 → 一次 403 就永久空白。
+  const s = {
+    raw: th.thumb || '',
+    referer,
     '--ox': String(th.offsetX || 0),
     '--tw': String(w),
     '--th': String(h),
     '--sw': String(sw)
   }
+  s.key = prepareSprite(s)
+  return s
 }
 
 // get-ex-webpage 失败时主进程返回 null(B 线),具体原因在只读通道 eh-webpage-last-error 里。
@@ -1233,6 +1248,12 @@ const loadMoreOnlineThumbs = async () => {
       thumbsExhausted = true
       return 0
     }
+    // ★ 首图闸门(A2):首屏那张雪碧图还没着落时,先别拉下一页。
+    //   尾页雪碧图通常只有 1~2 格(≈10KB),首屏那张是 20 格(≈200KB+),
+    //   两边同时发出去一定是小的先画完 —— 观感就是「第一页永远最后出来/干脆不出来」。
+    //   spritePending 自带 1.5s 兜底:超过就不再等,不能把整本卡死。
+    //   闸门放行后由 watch(spriteSettledTick) 再触发一次加载。
+    if (previewItems.value.length && spritePending(previewItems.value[0].sprite)) return 0
     // 与侧栏共用游标:侧栏已经拉过更多页时,直接接在它后面继续(避免同页两边各拉一次)
     const page = Math.max(nextThumbPage, Number(b.thumbPageCursor) || 1)
     const more = await fetchGalleryThumbsPage({
@@ -1264,7 +1285,9 @@ const loadMoreOnlineThumbs = async () => {
     // 单页失败就停:本次打开不再继续请求,避免滚到底时无限重试
     thumbsExhausted = true
   } finally {
-    onlineThumbsBusy = false
+    // ★ 按 token 复位:切书时旧调用收尾不能把「新请求正在用的锁」清掉,
+    //   否则同一本会并发发出两页请求(旧代码这里是无条件置 false)。
+    if (token === previewToken) onlineThumbsBusy = false
   }
   return added
 }
@@ -1300,19 +1323,25 @@ const enrichOnlineBook = async (book) => {
       return
     }
     if (!stillMine()) return
+    // ★ 不能整体替换 thumbnails:这份数组是详细界面和侧边详情**共用**的。
+    //   以前这里 setPreviewThumbnails(firstThumbs) 只塞回详情页那 20 张、游标归 1,
+    //   侧栏已经翻到的第 2..N 页被一起抹掉 → 侧栏从头重拉、全是重复,
+    //   「无进展就停」把网格钉死在首屏。现在按 href 合并:详情页的首批优先,已有的往后接。
+    //   ⚠ 只接「确认属于本书」的那份(owner 校验),别把上一本的脏数据又接回来。
+    const prevOwner = (bookDetail.value && bookDetail.value.thumbsOwnerId) || ''
+    const prevThumbs = (prevOwner && prevOwner === (book && book.id)) ? (bookDetail.value.thumbnails || []) : []
+    const firstThumbs = mergeThumbLists(detail.thumbnails || [], prevThumbs)
     Object.assign(bookDetail.value, mergeDetailIntoBook(bookDetail.value, detail))
-    const firstThumbs = detail.thumbnails || []
     previewItems.value = firstThumbs.map(th => ({ sprite: spriteStyleOf(th) }))
     // 详情页一页只给 20 张缩略图:总数按页数算,剩下的由 loadMoreOnlineThumbs() 按需逐页追加
     const pages = Number(detail.pageCount) || firstThumbs.length
     previewTotal.value = Math.max(pages, firstThumbs.length)
     previewRawTotal.value = previewTotal.value
     setPreviewThumbnails(firstThumbs, book && book.id)
-    // ⚠ 共用游标必须与「已经加载到第几页」一致:上面这次详情解析已经把 thumbnails
-    //   换回了首批 20 张,所以游标(侧栏也读它)要一并归 1。
-    //   继承旧游标会从第 N 页直接开始拉,第 2..N-1 页的图永远补不回来(网格中间留洞)。
-    book.thumbPageCursor = 1
-    nextThumbPage = 1
+    // ⚠ 游标:详情页给的是 ?p=1 那一批(第 1 页),所以从第 2 页开始续拉,不再白拉一次重复页(A7);
+    //   但**绝不能把它写回 1** —— 侧栏可能已经翻到第 N 页,归 1 会让它把看过的页全部重拉一遍。
+    book.thumbPageCursor = Math.max(2, Number(book.thumbPageCursor) || 0)
+    nextThumbPage = book.thumbPageCursor
     seenThumbHrefs = new Set(firstThumbs.map(t => t && t.href).filter(Boolean))
     thumbEmptyStreak = 0
     thumbsExhausted = previewTotal.value <= firstThumbs.length
@@ -1442,6 +1471,13 @@ const previewAutoLimit = ref(PREVIEW_AUTO_PAGES)
 const previewSentinel = ref(null)
 let previewObserver = null
 let previewAutoBusy = false
+// 哨兵是否还在可视区(纵向留 200px 余量):分页自动加载的唯一触发条件
+const sentinelVisible = () => {
+  const el = previewSentinel.value
+  if (!el) return false
+  const rect = el.getBoundingClientRect()
+  return rect.top < (window.innerHeight || 0) + 200 && rect.bottom > -200
+}
 const autoLoadMoreIfNeeded = async () => {
   if (previewAutoBusy || previewLoading.value) return
   if (previewItems.value.length >= previewTotal.value) return
@@ -1455,11 +1491,8 @@ const autoLoadMoreIfNeeded = async () => {
     if (previewItems.value.length <= before) return
     // 内容还不够高、哨兵仍然在可视区里:继续加载,直到撑满或加载完
     await nextTick()
-    const el = previewSentinel.value
-    if (el && previewItems.value.length < previewTotal.value) {
-      const rect = el.getBoundingClientRect()
-      const visible = rect.top < (window.innerHeight || 0) + 200 && rect.bottom > -200
-      if (visible) await autoLoadMoreIfNeeded()
+    if (previewItems.value.length < previewTotal.value && sentinelVisible()) {
+      await autoLoadMoreIfNeeded()
     }
   } finally {
     previewAutoBusy = false
@@ -1476,6 +1509,17 @@ const setupPreviewObserver = () => {
 }
 watch(previewSentinel, (el) => { if (el) setupPreviewObserver() })
 onBeforeUnmount(() => { if (previewObserver) previewObserver.disconnect() })
+
+// 首图刚有着落(预载成功/彻底失败):上面的「首图闸门」可能刚把一页请求挡回去了,
+// 这里补一次;但仍然只在哨兵可见时补,别在用户没滚到底时抢带宽。
+watch(spriteSettledTick, () => {
+  if (!bookDetail.value?.online || isWnacgUrl(bookDetail.value.url)) return
+  if (previewLoading.value) return
+  if (previewItems.value.length >= previewTotal.value) return
+  if (thumbsExhausted) return
+  if (!sentinelVisible()) return
+  autoLoadMoreIfNeeded()
+})
 
 const loadMorePreview = async () => {
   // 在线画廊(EH):一次只拉一页缩略图;本地书仍按 PREVIEW_AUTO_PAGES 批量取图
@@ -1527,21 +1571,50 @@ const loadLocalPreview = async (book) => {
   }
 }
 
-// 换书就重新准备预览(在线书先拉详情页,本地书直接取图)
-watch(() => bookDetail.value?.id, (id) => {
-  previewToken++
-  // ★ 真正取消上一本书还在飞的网络请求。
-  //   以前只有 previewToken++ —— 那只是让回调不生效,主进程里的 fetch 还在跑:
-  //   继续占代理连接、继续耗带宽。用户连点几本 = 后台堆几个没人要的请求,
-  //   越点越慢(这正是「比原网页慢很多」的一大原因)。
-  //   现在切书时直接让主进程 abort 掉「详情/预览」这一组的连接。
-  // ⚠ .catch 必须写:invoke 返回的是 Promise,同步 try/catch 抓不到拒绝;
-  //   网页版/测试环境没有这个 IPC 通道,不 catch 会刷一堆 unhandledRejection。
-  const cancelReq = (g) => { try { const p = ipcRenderer.invoke('cancel-ex-webpage', { groupId: g }); if (p && p.catch) p.catch(() => {}) } catch (e) { /* 忽略 */ } }
+// ★ 真正取消上一本书还在飞的网络请求。
+//   以前只有 previewToken++ —— 那只是让回调不生效,主进程里的 fetch 还在跑:
+//   继续占代理连接、继续耗带宽。用户连点几本 = 后台堆几个没人要的请求,
+//   越点越慢(这正是「比原网页慢很多」的一大原因)。
+//   现在切书时直接让主进程 abort 掉「详情/预览」这一组的连接。
+// ⚠ .catch 必须写:invoke 返回的是 Promise,同步 try/catch 抓不到拒绝;
+//   网页版/测试环境没有这个 IPC 通道,不 catch 会刷一堆 unhandledRejection。
+const cancelReq = (g) => {
+  try {
+    const p = ipcRenderer.invoke('cancel-ex-webpage', { groupId: g })
+    if (p && p.catch) p.catch(() => {})
+  } catch (e) { /* 忽略 */ }
+}
+const cancelPreviewGroups = () => {
   cancelReq('wnacg-detail')
   cancelReq('eh-detail')
   cancelReq('wnacg-thumbs')
   cancelReq('eh-thumbs')
+}
+
+// 关闭弹窗 = 这一轮预览彻底结束。
+// destroy-on-close 只拆掉插槽里的 DOM,组件实例还在(父容器常驻),
+// 所以 onBeforeUnmount 不会触发 —— 以前这里既不停请求也不作废令牌,
+// 关掉弹窗后详情页还在后台下载完、还会继续发缩略图分页。
+// ⚠ 重新打开同一本时 bookDetail.id 没变,下面的换书 watch 不会触发,
+//   所以「打开」这一侧要自己补一次初始化(否则会停在一个空网格上)。
+watch(dialogVisibleBookDetail, (v) => {
+  if (!v) {
+    previewToken++
+    cancelPreviewGroups()
+    onlineThumbsBusy = false
+    previewLoading.value = false
+    return
+  }
+  const b = bookDetail.value
+  if (!b || !b.id) return
+  if (previewItems.value.length) return
+  primePreview(b.id)
+})
+
+// 为「这本书」重置并准备预览(换书、重新打开共用同一套流程)
+const primePreview = (id) => {
+  previewToken++
+  cancelPreviewGroups()
   previewItems.value = []
   previewRawTotal.value = 0
   previewAutoLimit.value = PREVIEW_AUTO_PAGES
@@ -1575,7 +1648,7 @@ watch(() => bookDetail.value?.id, (id) => {
       if (!isWnacgUrl(b.url)) {
         previewTotal.value = Math.max(Number(b.pageCount) || 0, previewItems.value.length)
         previewRawTotal.value = previewTotal.value
-        nextThumbPage = Math.max(1, Number(b.thumbPageCursor) || 1)
+        nextThumbPage = Math.max(2, Number(b.thumbPageCursor) || 0)
         seenThumbHrefs = new Set(b.thumbnails.map(th => th && th.href).filter(Boolean))
         thumbEmptyStreak = 0
         thumbsExhausted = previewTotal.value <= previewItems.value.length
@@ -1591,7 +1664,9 @@ watch(() => bookDetail.value?.id, (id) => {
     return
   }
   if (b.filepath && b.type) loadLocalPreview(b)
-}, { immediate: true })
+}
+// 换书就重新准备预览(在线书先拉详情页,本地书直接取图)
+watch(() => bookDetail.value?.id, (id) => primePreview(id), { immediate: true })
 
 // 点预览里的某一页 → 直接读(交给主界面打开阅读器)
 const readFromPreview = (index = 0) => {
@@ -2730,6 +2805,8 @@ defineExpose({
   gap: 6px
   align-items: flex-start
 .book-preview-item
+  // 重试图标/角标要相对格子定位
+  position: relative
   // ★ 格子尺寸改成随窗口缩放(原来死钉 118px):宽弹窗里 118px 铺满一大片、
   //   每格却只有指甲盖大,用户反馈「预览图太小」。现在 --preview-cell 由窗口宽度决定
   //   (118px 起步,8.5vw,上限 190px),和 wnacg 的 160px / EH 的 ~150px 高度一个量级。
@@ -2761,6 +2838,34 @@ defineExpose({
 .book-preview-item.is-sprite
   aspect-ratio: auto
   height: calc(var(--preview-cell, 118px) * var(--th, 1.4) / var(--tw, 1))
+  // ★ 离屏占位必须和真实高度同比例:基础规则里写的是 4/3(≈1.333),
+  //   而 EH 的格子是 200×300(1.5)——差 16%,滚动条长度在离屏格子进入视口时跳变。
+  //   这里按 --th/--tw 算;两个变量只绑在雪碧图格子上,所以只能写在 .is-sprite 里
+  //   (写进基础规则会让本地书的 <img> 格子拿到空变量,整条声明失效)。
+  contain-intrinsic-size: auto var(--preview-cell, 118px) calc(var(--preview-cell, 118px) * var(--th, 1.4) / var(--tw, 1))
+// 雪碧图彻底加载失败(直连和代理都没成):给一层浅灰底 + 右下角重试图标,
+// 明确告诉用户「这里本该有图」,而不是一片看不懂的空白。
+.book-preview-item.is-sprite-failed
+  background: var(--el-fill-color-lighter, rgba(0, 0, 0, .04))
+.preview-sprite-retry
+  position: absolute
+  right: 4px
+  bottom: 4px
+  z-index: 3
+  display: flex
+  align-items: center
+  justify-content: center
+  width: 18px
+  height: 18px
+  border-radius: 50%
+  background: rgba(0, 0, 0, .45)
+  color: #fff
+  font-size: 12px
+  line-height: 1
+  cursor: pointer
+  user-select: none
+  &:hover
+    background: rgba(0, 0, 0, .65)
 // 预览格的「空白占位」:图还没解码出来 / 没有图时铺一层极淡的底,
 // 只表示「这里有一格」,不是破图也不是转圈(用户要求加载时不要残缺图)
 .book-preview-pending

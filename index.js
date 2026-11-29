@@ -4765,7 +4765,14 @@ ipcMain.handle('get-ex-webpage', async (event, { url, cookie, groupId } = {}) =>
   const cached = exWebpageCacheGet(cacheKey)
   if (cached) return cached
   // ② 同一 key 正在飞:复用同一个 Promise(连点同一本不再重复请求)
-  const inflight = exWebpageInflight.get(cacheKey)
+  // ★ inflight 必须按「缓存键 + groupId」隔离,不能只按缓存键:
+  //   详细界面(eh-detail)和侧边详情(eh-side-detail)可能同时要同一个详情页,
+  //   只按缓存键共用时,两边拿到的是**同一次 fetch + 同一个 AbortController**——
+  //   任意一边切书调 cancel-ex-webpage 就会把另一边正在等的请求一起 abort 掉,
+  //   另一边拿到 null → 显示「获取失败」。分组隔离后,同组内仍然复用(连点同一本),
+  //   跨组各发一次;页面级缓存(TTL)照旧兜住「先后打开」的重复。
+  const inflightKey = cacheKey + '|' + String(groupId || '')
+  const inflight = exWebpageInflight.get(inflightKey)
   if (inflight) return inflight
   const task = (async () => {
     try {
@@ -4814,6 +4821,12 @@ ipcMain.handle('get-ex-webpage', async (event, { url, cookie, groupId } = {}) =>
         lastErr = new Error('Empty response, maybe the cookie is expired')
       } catch (e) {
         lastErr = e
+        // ★ 主动取消(get-ex-webpage 被 cancel-ex-webpage abort)必须立刻结束:
+        //   以前这里不区分错误类型,AbortError 也被当成「网络抖动」→ 400ms 后再发一次,
+        //   于是「切书时已经断掉的请求」会换一条新连接继续跑到 15 秒超时 ——
+        //   用户点的另一本明明已经切换,后台仍在为上一本耗带宽/占代理。
+        //   判断口径与下面 catch 里的一致(AbortError 或 message 含 aborted)。
+        if (e && (e.name === 'AbortError' || /aborted/i.test(String(e.message || '')))) throw e
         // 第一次失败且是网络类错误(超时/被重置/异常):稍等再试一次
         if (attempt === 0) await new Promise(r => setTimeout(r, 400))
       }
@@ -4835,12 +4848,12 @@ ipcMain.handle('get-ex-webpage', async (event, { url, cookie, groupId } = {}) =>
     return null
   }
   })()
-  exWebpageInflight.set(cacheKey, task)
+  exWebpageInflight.set(inflightKey, task)
   try {
     return await task
   } finally {
     // ④ 无论成败都要摘掉 inflight,否则后续请求会永远拿到一个旧 Promise
-    exWebpageInflight.delete(cacheKey)
+    exWebpageInflight.delete(inflightKey)
   }
 })
 
