@@ -350,9 +350,13 @@ const runGalleryDownload = async ({
   //   以前这里只认 knownPageCount(前端从书架带过来的),从在线搜索结果、详情页、阅读器发起的下载
   //   一路传 0,于是 total 缩成 links.length —— 少收几页时**根本发现不了缺口**(完成判定只能看 failed),
   //   用户看到的就是「明明没下完却显示已完成 + 封面空白」。
+  // ★ EH 的「of N images」优先;它取不到时才信前端传的 pageCount(那是书架卡片的旧值,
+  //   可能来自别的版本,把 total 撑大就会凭空造出「缺页」)。
   const ehImageCount = Math.max(0, Number(linkStats && linkStats.imageCount) || 0)
-  const pageCount = Math.max(ehImageCount, Math.max(0, Number(knownPageCount) || 0))
-  // links 可能少收(EH 限速/反爬时静默丢页):与 EH 标注页数取大,计数不会出现 done > total
+  const pageCount = ehImageCount > 0
+    ? ehImageCount
+    : Math.max(0, Number(knownPageCount) || 0)
+  // links 可能少收(EH 限速/反爬时静默丢页):与标注页数取大,计数不会出现 done > total
   const total = Math.max(links.length, pageCount)
   // 断点续传的初始计数:**先扫一遍目录里已下好的页**,让进度从真实值开始。
   // ⚠ 只统计「落在 1..total 序号范围内」的文件 —— 以前是 /^0*\d+\./ 全收,

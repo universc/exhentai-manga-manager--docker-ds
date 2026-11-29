@@ -6709,12 +6709,12 @@ const runDownloadJob = (rec) => {
       rec.status = state.stopped
         ? 'paused'
         : ((rec.failed | 0) === 0 && missing === 0 && diskShort <= 0 ? 'done' : 'failed')
+      // ★ error 这一格是「失败原因」,只能放真实原因。
+      //   以前这里把缺口叙述写进 error(「还缺 2 页(21-22),点「继续」补齐」),
+      //   结果是界面上的失败原因被替换成一句统计 —— 用户要的是「为什么失败」。
+      //   缺口信息本来就记在 missing / missingRanges 上,完成判定照用,不必占文案。
       if (rec.status === 'failed' && !rec.error) {
-        rec.error = missing > 0
-          ? ('还缺 ' + missing + ' 页' + (rec.missingRanges ? '(' + rec.missingRanges + ')' : '') + ',点「继续」补齐')
-          : (diskShort > 0 && wantDisk > 0
-              ? ('目录里只有 ' + onDisk + '/' + wantDisk + ' 页,点「继续」补齐')
-              : (rec.lastError || '部分页面下载失败'))
+        rec.error = rec.lastError || '部分页面下载失败'
       }
       // ⚠ 这里 status 只可能是 done / failed / paused,不可能是 waiting(gpBlocked 已在上面的分支分流),
       //   以前写成 `status === 'failed' || status === 'waiting'`,后半句是永远不成立的死代码。

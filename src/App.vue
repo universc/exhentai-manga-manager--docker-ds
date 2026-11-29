@@ -5946,28 +5946,29 @@ export default defineComponent({
       //   75 页里 20 页好、55 页坏,进度条照样 100% 且是绿的)。
       const total = Number(task.total) || 0
       const done = Number(task.done) || 0
-      const short = total > 0 && done < total
+      // 「算不算没下完」只认后端按磁盘算出来的 missing:
+      // 拿 done 与 total 的差值判会误伤(total 可能被旧 pageCount 撑大)。
+      const short = (task.missing | 0) > 0
       // 绅士漫画:逐页图按页、Server1/2 按已收字节,主进程直接给 percent
       if (task.source === 'wnacg') {
         if (task.status === 'done' && !short) return 100
         const p = Number(task.percent) || 0
-        if (total > 0) return Math.min(99, Math.round((done / total) * 100))
+        if (total > 0) return Math.min(short ? 99 : 100, Math.round((done / total) * 100))
         if (p > 0) return Math.min(short ? 99 : 100, p)
         return task.status === 'done' && !short ? 100 : 0
       }
       if (!total) return task.status === 'done' ? 100 : 0
+      // 失败页不算进度(以前 done+failed 一起算,满页坏也显示 100%)
       const pct = Math.round((done / total) * 100)
-      // 没真正下完就封顶 99%,不给一个「满绿」的假象
-      return Math.min(task.status === 'done' && !short ? 100 : 99, pct)
+      return Math.min(short ? 99 : 100, pct)
     },
-    // 界面上该显示的状态:后端标了 done、但磁盘页数明显不够时,按「未完成」显示。
-    // 这样「20/75 已完成」不会再有,而是「20/75 未完成」并提示点继续。
+    // 界面上该显示的状态:后端标了 done、但磁盘页数确实不够时,按「未完成」显示。
+    // 只认后端算出来的 missing(它以磁盘上的真实页数为准),不看 done 与 total 的差值 ——
+    // total 可能被前端传的旧 pageCount 撑大,拿它做差会凭空判出一堆「缺页」。
     downloadEffectiveStatus (task) {
       if (!task) return 'downloading'
       if (task.status !== 'done') return task.status
-      const total = Number(task.total) || 0
-      const done = Number(task.done) || 0
-      if (total > 0 && done < total) return 'failed'
+      if ((task.missing | 0) > 0) return 'failed'
       return 'done'
     },
     // 失败原因说人话(noPages 这种内部代号用户看不懂)。
@@ -6065,24 +6066,21 @@ export default defineComponent({
       if (task.phase === 'links' && task.status === 'downloading') return ''
       if ((task.fallback | 0) > 0) return this.$t('m.downloadFallback', { n: task.fallback | 0 })
       if (task.status === 'waiting' && task.error === 'gp') return this.$t('m.downloadErrGpShort')
-      // 缺口页:磁盘上确实还差几页,必须显式告诉用户「还缺 N 页 / 缺哪几页」
+      // ★★这一格是「失败原因」:真实原因永远优先。
+      //   以前把缺页统计(「还缺 2 页(21-22),点「继续」补齐」)塞在最前面,
+      //   把所有真实原因都盖掉了 —— 用户看到的就只剩一句页数统计。
+      // 站点级封禁/IP 限速:照 JHenTai 的 pause 语义停在「等待中」,文案要说清「不是坏了,是等解封」
+      if (task.status === 'waiting' && task.error === 'banned') return this.$t('m.downloadErrBannedShort')
+      if (task.status === 'waiting' && task.error === 'imageLimit') return this.$t('m.downloadErrImageLimitShort')
+      if (task.error) return this.downloadErrorText(task.error)
+      // 没拿到任何具体原因时才兜底说缺口(至少让用户知道点「继续」能补齐)。
+      // 缺口本身由封面圆环 / 进度条 / 页数体现,不需要再抢失败原因的位。
       if ((task.missing | 0) > 0) {
         return this.$t('m.downloadMissingShort', {
           n: task.missing | 0,
           ranges: task.missingRanges || ''
         })
       }
-      // ★ 后端标了 done、但页数明显不够(老记录 / 漏判):也要明说缺多少,
-      //   否则界面上就是「20/75 已完成」这种自相矛盾的状态(用户截图里的那种)。
-      const total = Number(task.total) || 0
-      const done = Number(task.done) || 0
-      if (task.status === 'done' && total > 0 && done < total) {
-        return this.$t('m.downloadMissingShort', { n: total - done, ranges: '' })
-      }
-      // 站点级封禁/IP 限速:照 JHenTai 的 pause 语义停在「等待中」,文案要说清「不是坏了,是等解封」
-      if (task.status === 'waiting' && task.error === 'banned') return this.$t('m.downloadErrBannedShort')
-      if (task.status === 'waiting' && task.error === 'imageLimit') return this.$t('m.downloadErrImageLimitShort')
-      if (task.error) return this.downloadErrorText(task.error)
       return ''
     },
     downloadStatusText (status) {
