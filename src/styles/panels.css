@@ -1713,3 +1713,44 @@
     /* 尺寸统一在上面的 .el-button 规则里,这里只保留语义化的类名 */
     flex: none;
 }
+
+/* =============================================================================
+ * 去掉「可聚焦滚动容器」左上角那条闪烁的竖线
+ *
+ * Chromium 给带 tabindex 的可滚动容器(全屏详情弹窗、阅读器抽屉、预览区)聚焦后,
+ * 会在内容起点画一个**文本插入光标** —— 视觉上就是左上角一条 2px 宽、约 35px 高的
+ * 闪烁竖条(用户截图:详情预览 / 侧边预览选完页之后出现)。
+ *
+ * 这些容器本身不承载输入,统一把 caret-color 关掉;真正的输入框 / 可编辑元素
+ * 在下面显式恢复(否则改标题、加标签时光标也没了)。
+ * ========================================================================== */
+.el-dialog,
+.el-drawer,
+.el-drawer__body,
+.el-overlay .el-dialog__body,
+.collection-bottom-drawer,
+.detail-panel,
+.book-preview-strip,
+.viewer-container,
+.drawer-viewer-body,
+.drawer-viewer-side {
+    caret-color: transparent;
+}
+
+.el-dialog input,
+.el-dialog textarea,
+.el-dialog [contenteditable],
+.el-dialog [contenteditable] *,
+.el-drawer input,
+.el-drawer textarea,
+.el-drawer [contenteditable],
+.el-drawer [contenteditable] *,
+.collection-bottom-drawer input,
+.detail-panel input,
+.detail-panel textarea,
+.viewer-container input,
+.viewer-container textarea,
+.viewer-container [contenteditable],
+.viewer-container [contenteditable] * {
+    caret-color: auto;
+}
