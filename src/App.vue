@@ -1697,6 +1697,13 @@ export default defineComponent({
         this.handleSortChange(base, this.displayBookList)
       }
     },
+    // 侧栏「返回」按钮是否显示(有历史才显示)。
+    // ⚠ 必须写在 computed 里:以前它是 methods 里的一个方法,模板写
+    //   :can-navigate-back="sideDetailCanGoBack" —— 传过去的是**函数本身**(永远为真),
+    //   所以不管栈里有没有历史,箭头都一直显示。改成 computed 才会按栈深度实时求值。
+    sideDetailCanGoBack () {
+      return this.sideDetailNavDepth > 0
+    },
   },
   watch: {
     // 卡片尺寸/样式变了 → 同步窗口最小宽度(主进程 setMinimumSize)
@@ -3783,11 +3790,6 @@ export default defineComponent({
     // ★ 侧栏内部跳转(点合集成员 / 点合集里的一话):**留在侧栏**切换到那本书,
     //   并把「上一本」压进返回栈 —— 用户可以点返回退回合集。
     //   用户要求:侧栏里点合集预览图应进侧栏;只有详情弹窗里点才进那本书的详情。
-    // 侧栏「返回」按钮是否显示(有历史才显示)
-    sideDetailCanGoBack () {
-      // 读的是 data 里的深度,不是 _sideDetailNavStack(后者非响应式,computed 不会重算)
-      return this.sideDetailNavDepth > 0
-    },
     onSideDetailOpenInPanel (book) {
       if (!book) return
       const cur = this.bookDetail
@@ -7729,6 +7731,9 @@ export default defineComponent({
       if (indexNext >= 0 && indexNext < activeBookList.length) {
         const selectBook = activeBookList[indexNext]
         setTimeout(() => {
+          // 阅读器换书 = 离开「侧栏内部导航」那条链:返回栈作废,否则箭头会一直挂着
+          this._sideDetailNavStack = []
+          this.sideDetailNavDepth = 0
           this.bookDetail = selectBook
           this.$refs.InternalViewerRef.viewManga(selectBook)
           this.comments = []
@@ -7744,6 +7749,9 @@ export default defineComponent({
       const activeBookList = this.drawerVisibleCollection ? this.openCollectionBookList : _.filter(this.displayBookList, book => this.isBook(book) && this.isVisibleBook(book))
       const selectBook = _.sample(activeBookList)
       setTimeout(() => {
+        // 同上:随机跳一本也把侧栏返回栈清掉
+        this._sideDetailNavStack = []
+        this.sideDetailNavDepth = 0
         this.bookDetail = selectBook
         this.$refs.InternalViewerRef.viewManga(selectBook)
         this.comments = []
