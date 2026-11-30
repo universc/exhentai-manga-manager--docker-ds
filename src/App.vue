@@ -3660,7 +3660,7 @@ export default defineComponent({
         this.quickTagDialogVisible = false
         await this.loadBookList(false)
       } else {
-        this.printMessage('error', res?.error || 'rename failed')
+        this.printMessage('error', res?.error || this.$t('m.renameTagFailed'))
       }
     },
     async quickTagRemoveFromBook () {
@@ -3684,7 +3684,7 @@ export default defineComponent({
         this.quickTagDialogVisible = false
         await this.loadBookList(false)
       } else {
-        this.printMessage('error', res?.error || 'delete failed')
+        this.printMessage('error', res?.error || this.$t('m.deleteTagFailed'))
       }
     },
     searchFromTag (tag, cat) {
@@ -5592,6 +5592,43 @@ export default defineComponent({
       if (kind === 'single' && s.moveSinglePath) return String(s.moveSinglePath).trim()
       return ''
     },
+    // 移动失败的说明文案:后端给的是错误码,这里翻成人话,并按原因分组 + 带上书名。
+    // 以前直接把代码 join 起来("noDir, noDir, noDir"),用户根本不知道发生了什么,
+    // 也不知道是「文件没了」还是「路径没记」。
+    moveFailureText (badList) {
+      const reasonOf = (code) => {
+        const c = String(code || '')
+        if (c === 'srcMissing' || c === 'noDir') return this.$t('m.moveErrSrcMissing')
+        if (c === 'noRecordDir' || c === 'noPath') return this.$t('m.moveErrNoPath')
+        if (c === 'notFound') return this.$t('m.moveErrNotFound')
+        if (c === 'downloading') return this.$t('m.moveErrDownloading')
+        if (c === 'alreadyMoved') return this.$t('m.downloadAlreadyMoved')
+        if (c === 'noTarget') return this.$t('m.moveErrNoTarget')
+        if (c === 'libraryOffline') return this.$t('m.errLibraryOffline')
+        if (c === 'permissionDenied') return this.$t('m.moveErrPermission')
+        if (c === 'noSpace') return this.$t('m.moveErrNoSpace')
+        if (c === 'fileBusy') return this.$t('m.moveErrBusy')
+        if (c === 'badDest') return this.$t('m.moveErrBadDest')
+        if (c.startsWith('moveFailed:')) return this.$t('m.moveErrFailed') + c.slice(11).trim().slice(0, 80)
+        return this.downloadErrorText(c) || c
+      }
+      const groups = []
+      for (const x of badList || []) {
+        const reason = reasonOf(x && x.error)
+        let g = groups.find(v => v.reason === reason)
+        if (!g) { g = { reason, names: [] }; groups.push(g) }
+        // 书名优先后端随结果带回来的(记录已被删掉时也能说清是哪本)
+        const rec = this.downloadRecords.find(t => t.id === (x && x.id))
+        const raw = String((x && x.title) || (rec && rec.title) || '').trim()
+        const name = raw.length > 16 ? raw.slice(0, 16) + '…' : raw
+        if (name) g.names.push(name)
+      }
+      return groups.map(g => {
+        const shown = g.names.slice(0, 3).map(n => '《' + n + '》').join('')
+        const more = g.names.length > 3 ? this.$t('m.moveErrMore', { n: g.names.length - 3 }) : ''
+        return g.reason + (shown ? ' —— ' + shown + more : '')
+      }).join(';')
+    },
     // 真正执行移动(后端:搬文件 + 在目标库登记书 + 生成封面)
     async runMoveDownloads (ids, target) {
       try {
@@ -5613,7 +5650,12 @@ export default defineComponent({
           else r = { ok: false, error: (r && r.error) || (r2 && r2.error) || 'failed', results: [...((r && r.results) || []), ...((r2 && r2.results) || [])] }
         }
         if (!r) r = { ok: false, error: 'noIds' }
-        if (!r || !r.ok) { this.printMessage('error', (r && r.error) || this.$t('m.downloadMoveFailed')); return }
+        if (!r || !r.ok) {
+          // 顶部错误也要翻译:以前直接拼 r.error("libraryOffline" / "noTarget" 这种)
+          const text = this.downloadErrorText(r && r.error)
+          this.printMessage('error', text ? this.$t('m.downloadMoveFailed') + ':' + text : this.$t('m.downloadMoveFailed'))
+          return
+        }
         const okList = (r.results || []).filter(x => x.ok)
         const badList = (r.results || []).filter(x => !x.ok)
         for (const x of okList) {
@@ -5633,7 +5675,7 @@ export default defineComponent({
           if (okList.some(x => x.inLibrary)) this.loadBookList(false)
         }
         if (badList.length) {
-          this.printMessage('warning', this.$t('m.downloadMovePartial', { n: badList.length, err: badList.map(x => x.error).join(', ') }))
+          this.printMessage('warning', this.$t('m.downloadMovePartial', { n: badList.length, err: this.moveFailureText(badList) }))
         }
         this.refreshDownloadRecords()
       } catch (e) {
@@ -6245,6 +6287,9 @@ export default defineComponent({
         noImageUrl: 'm.downloadErrNoUrl',
         noPath: 'm.downloadNeedPath',
         noDir: 'm.downloadNeedPath',
+        // 移动/重下时的两种「找不到」:分开说,别再一律甩「请先设置下载目录」
+        noRecordDir: 'm.moveErrNoPath',
+        srcMissing: 'm.moveErrSrcMissing',
         notLoggedIn: 'm.favoriteLoginNeeded',
         needLogin: 'm.favoriteLoginNeeded',
         alreadyMoved: 'm.downloadAlreadyMoved',
@@ -6717,7 +6762,10 @@ export default defineComponent({
         } else if (res && res.error === 'canceled') {
           // 用户取消了目录选择:不打扰
         } else {
-          this.printMessage('error', this.$t('m.wnacgDlFail') + (res && res.error ? ': ' + res.error : ''))
+          // 后端回的是代码(noServer1 / noImages / badUrl …):翻成人话再显示,
+          // 以前是「下载失败: noServer1」这种英文串
+          const text = this.downloadErrorText(res && res.error)
+          this.printMessage('error', text ? this.$t('m.wnacgDlFail') + ':' + text : this.$t('m.wnacgDlFail'))
         }
       } catch (e) {
         this.printMessage('error', this.$t('m.wnacgDlFail') + ': ' + String((e && e.message) || e))

@@ -6300,6 +6300,40 @@ ipcMain.handle('wnacg-download-action', async (event, arg) => {
   return { ok: false, error: 'badAction' }
 })
 
+// 文件系统异常 → 稳定错误码(界面再翻成人话)。
+// 直接把 node 的 message 透给用户会是
+// "EPERM: operation not permitted, rename '/vol1/…' -> '/vol3/…'" 这种中英混杂的长串。
+const moveFailCode = (e) => {
+  const code = String((e && e.code) || '')
+  if (code === 'EACCES' || code === 'EPERM') return 'permissionDenied'
+  if (code === 'ENOSPC') return 'noSpace'
+  if (code === 'ENOENT') return 'srcMissing'
+  if (code === 'EBUSY') return 'fileBusy'
+  if (code === 'ENOTDIR' || code === 'EISDIR') return 'badDest'
+  return 'moveFailed:' + String((e && e.message) || e).slice(0, 160)
+}
+
+// 主进程这边没有 i18n(vue-i18n 只在渲染进程),自动移动的通知是用中文直接发的,
+// 错误码也在这里翻一次,别把 noDir / srcMissing 这种码甩进「通知」里。
+const moveErrorZh = (code) => {
+  const c = String(code || '')
+  if (c.startsWith('moveFailed:')) return '移动时出错:' + c.slice(11).trim()
+  return ({
+    srcMissing: '找不到要移动的文件(可能已被移走或删除)',
+    noRecordDir: '记录里没有文件路径',
+    noDir: '找不到要移动的文件',
+    notFound: '记录不存在',
+    downloading: '还在下载中',
+    alreadyMoved: '已经移动过了',
+    libraryOffline: '漫画库不可用(磁盘未挂载)',
+    noTarget: '没有目标文件夹',
+    permissionDenied: '目标文件夹没有写入权限',
+    noSpace: '目标磁盘空间不足',
+    fileBusy: '文件被占用',
+    badDest: '目标路径不合法'
+  }[c] || c)
+}
+
 // 把一条已完成的紳士漫畫任务移进本地库 / 任意文件夹。
 // 与 EH 的 runMoveDownloads 分开写:那边只认 downloadTasks,而且只搬目录;
 // 这里还要支持「Server1/2 下回来的单个 zip」,搬完同样要在库里登记 + 生成封面。
@@ -6314,11 +6348,19 @@ const wnacgMoveTasks = async (ids, targetRoot, opts = {}) => {
   for (const id of ids) {
     const rec = wnacgDownloadTasks.get(id)
     if (!rec) { results.push({ id, ok: false, error: 'notFound' }); continue }
-    if (rec.status === 'downloading') { results.push({ id, ok: false, error: 'downloading' }); continue }
-    if (rec.movedTo) { results.push({ id, ok: false, error: 'alreadyMoved' }); continue }
+    if (rec.status === 'downloading') {
+      results.push({ id, ok: false, error: 'downloading', title: rec.title || '' })
+      continue
+    }
+    if (rec.movedTo) { results.push({ id, ok: false, error: 'alreadyMoved', title: rec.title || '' }); continue }
     // 源路径 = 这条任务真正下出来的那一件(整本文件夹 / 单个 zip),不是用户选的目录本身
     const src = wnacgArtifactOf(rec)
-    if (!src || !fs.existsSync(src)) { results.push({ id, ok: false, error: 'noDir' }); continue }
+    // 和 EH 那边同一口径:没记路径 / 记了但磁盘上没了,分开报(界面才能说清该怎么办)
+    if (!src) { results.push({ id, ok: false, error: 'noRecordDir', title: rec.title || '' }); continue }
+    if (!fs.existsSync(src)) {
+      results.push({ id, ok: false, error: 'srcMissing', title: rec.title || '', path: src })
+      continue
+    }
     try {
       // ★压缩包解压后移动:站点 Server1/2 下回来的是单个 zip,勾上后解压成文件夹再搬
       let dest = ''
@@ -6400,7 +6442,7 @@ const wnacgMoveTasks = async (ids, targetRoot, opts = {}) => {
       }
       results.push({ id, ok: true, dest, bookId, inLibrary: !!lib, removed: removeAfterMove })
     } catch (e) {
-      results.push({ id, ok: false, error: String((e && e.message) || e) })
+      results.push({ id, ok: false, error: moveFailCode(e), title: rec.title || '' })
     }
   }
   return { ok: true, results }
@@ -7435,7 +7477,10 @@ const runMoveDownloads = async (ids, targetRoot, opts = {}) => {
     const rec = downloadTasks.get(id)
     if (!rec) { results.push({ id, ok: false, error: 'notFound' }); continue }
     // 正在下的不给动(会写坏文件)
-    if (rec.status === 'downloading') { results.push({ id, ok: false, error: 'downloading' }); continue }
+    if (rec.status === 'downloading') {
+      results.push({ id, ok: false, error: 'downloading', title: rec.title || '' })
+      continue
+    }
     // ★ 源路径 = 这条任务真正下出来的那一件,不是「一定有 dir」。
     //   逐页图线路(wnacg read)才写 dir;Server1/2 下回来的是**单个 zip**,记在 filePath 里,
     //   dir 是空串 —— 以前这里只认 rec.dir,于是「压缩包解压后移动」对 zip 直接走 noDir,
@@ -7443,7 +7488,14 @@ const runMoveDownloads = async (ids, targetRoot, opts = {}) => {
     const src = rec.dir
       ? path.resolve(rec.dir)
       : (rec.filePath ? path.resolve(rec.filePath) : '')
-    if (!src || !fs.existsSync(src)) { results.push({ id, ok: false, error: 'noDir' }); continue }
+    // ★ 两种「找不到」必须分开报,不然界面上只会得到一串 noDir:
+    //   · noRecordDir —— 记录里根本没有路径(从没下完 / 记录被清过),得重新下载;
+    //   · srcMissing  —— 记录里有路径,但磁盘上没了(被手动挪走/删掉),得先把文件放回去。
+    if (!src) { results.push({ id, ok: false, error: 'noRecordDir', title: rec.title || '' }); continue }
+    if (!fs.existsSync(src)) {
+      results.push({ id, ok: false, error: 'srcMissing', title: rec.title || '', path: src })
+      continue
+    }
     try {
       // ★压缩包解压后移动(设置 → 功能 → 文件移动):勾上后先解压成文件夹,再搬文件夹
       let dest = ''
@@ -7531,7 +7583,8 @@ const runMoveDownloads = async (ids, targetRoot, opts = {}) => {
       }
       results.push({ id, ok: true, dest, bookId, coverPath, inLibrary: !!lib, removed: removeAfterMove })
     } catch (e) {
-      results.push({ id, ok: false, error: String((e && e.message) || e) })
+      // 同 wnacg:文件系统错误翻成稳定代码,别把英文原文透给用户
+      results.push({ id, ok: false, error: moveFailCode(e), title: rec.title || '' })
     }
   }
   return { ok: true, results }
@@ -7561,7 +7614,7 @@ const onDownloadFinished = (rec) => {
         .then(r => {
           const one = (r.results || [])[0]
           if (one && one.ok) sendMessageToWebContents('已自动移动到:' + one.dest)
-          else if (one && !one.ok) sendMessageToWebContents('自动移动失败:' + one.error)
+          else if (one && !one.ok) sendMessageToWebContents('自动移动失败:' + moveErrorZh(one.error))
         })
         .catch(e => sendMessageToWebContents('自动移动失败:' + ((e && e.message) || e)))
     }, 500)
