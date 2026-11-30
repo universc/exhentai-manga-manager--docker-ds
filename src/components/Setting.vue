@@ -282,6 +282,7 @@
                   <el-option :label="$t('m.viewerEndActionNext')" value="next"></el-option>
                   <el-option :label="$t('m.viewerEndActionRandom')" value="random"></el-option>
                   <el-option :label="$t('m.viewerEndActionDetail')" value="detail"></el-option>
+                  <el-option :label="$t('m.viewerEndActionFirst')" value="first"></el-option>
                 </el-select>
               </NameFormItem>
             </div>

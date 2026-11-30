@@ -1202,6 +1202,7 @@
     "autoUpscaleShareFilter": "过滤设置与上方「图片超分」共用:宽高都 ≥ 阈值的图不超分。",
     "viewerEndActionNone": "不处理",
     "viewerEndActionDetail": "进入详情界面",
+    "viewerEndActionFirst": "返回第一页",
     "viewerEndActionExit": "退出阅读器",
     "autoUpscale": "自动超分",
     "deleteAllBak": "删除全部 .bak 备份",

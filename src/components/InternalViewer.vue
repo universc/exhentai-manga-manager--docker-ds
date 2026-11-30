@@ -966,7 +966,7 @@ const exitViewer = () => {
 }
 
 // 阅读完成(滚动到最底部再往下滚 / 翻过最后一页)统一入口:
-//   设置 → 内置阅读器 →「阅读完成后」= 不处理 / 退出阅读器 / 打开下一本,
+//   设置 → 内置阅读器 →「阅读完成后」= 不处理 / 退出阅读器 / 打开下一本 / 返回第一页,
 //   另有「最后一页提示」开关,只在「不处理」时给一次提示(退出时提示没意义)。
 let lastPageTipShown = false
 // 到达最后一页就给一次提示(不依赖「再滚一次」,滚轮到底的判断在惯性滚动下并不可靠)
@@ -1003,7 +1003,31 @@ const handleReachEnd = () => {
     emit('openBookDetail')
     return
   }
+  if (action === 'first') {
+    backToFirstPage()
+    return
+  }
   maybeTipLastPage()
+}
+
+// 「阅读完成后 = 返回第一页」:回到开头但**不退出**阅读器。
+// 连续翻看/重读同一本时,比「退出再重进」顺手;也顺手把上一次跳页的自动校正取消,
+// 否则那几个 setTimeout 会在复位后又把视图拽回原来的页。
+const backToFirstPage = () => {
+  clearJumpCorrections()
+  const el = drawerViewerBody.value || document.querySelector('.drawer-viewer-body')
+  if (el) {
+    el.scrollTop = 0
+    el.scrollLeft = 0
+  }
+  // 单页 / 双页是「索引驱动」,必须显式归零;卷轴模式滚到顶后
+  // onViewerBodyScroll 会自己把 currentImageIndex 更新成 0。
+  if (imageStyleType.value !== 'scroll') currentImageIndex.value = 0
+  nextTick(() => {
+    const box = drawerViewerBody.value
+    if (box) { box.scrollTop = 0; box.scrollLeft = 0 }
+    scrollCurrentThumbnailIntoView()
+  })
 }
 
 // 越过第一页继续往前:与 handleReachEnd 对称 —— 开了「自动进入下一本」时,往回翻就回到上一本。

@@ -1182,6 +1182,7 @@
     "autoUpscaleShareFilter": "Filter settings are shared with \"Image upscale\" above.",
     "viewerEndActionNone": "Do nothing",
     "viewerEndActionDetail": "Open details",
+    "viewerEndActionFirst": "Back to the first page",
     "viewerEndActionExit": "Exit the reader",
     "autoUpscale": "Auto upscale",
     "deleteAllBak": "Delete all .bak backups",

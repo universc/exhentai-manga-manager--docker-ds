@@ -1204,6 +1204,7 @@
     "autoUpscaleShareFilter": "過濾設定與上方「圖片超分」共用:寬高都 ≥ 臨界值的圖不超分。",
     "viewerEndActionNone": "不處理",
     "viewerEndActionDetail": "進入詳情介面",
+    "viewerEndActionFirst": "返回第一頁",
     "viewerEndActionExit": "結束閱讀",
     "autoUpscale": "自動超分",
     "deleteAllBak": "刪除全部 .bak 備份",
