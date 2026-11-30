@@ -501,8 +501,14 @@
           </span>
         </div>
         <div class="collection-drawer-body">
+          <!-- 绅士漫画合集:抽屉先弹出来,章节/封面还在路上 —— 给个明确的加载态,
+               而不是让用户对着空抽屉猜「是不是没点动」 -->
+          <div v-if="collectionDrawerLoading" class="collection-drawer-loading">
+            <el-icon class="is-loading" :size="20"><Loading /></el-icon>
+            <span>{{ $t('m.loading') }}</span>
+          </div>
           <!-- 合集抽屉始终读合集自己的配置;collectionCardStyleEnabled 只保留字段,不再做渲染守卫 -->
-          <div v-if="collectionDrawerList.length" class="collection-book-card-list" :class="{ 'card-style-2': setting.collectionCardStyle2, 'card-style-3': setting.collectionCardStyle3 }" :role="setting.collectionCardStyle3 ? 'list' : undefined" :style="collectionCardStyleVars">
+          <div v-else-if="collectionDrawerList.length" class="collection-book-card-list" :class="{ 'card-style-2': setting.collectionCardStyle2, 'card-style-3': setting.collectionCardStyle3 }" :role="setting.collectionCardStyle3 ? 'list' : undefined" :style="collectionCardStyleVars">
             <div v-for="(book, index) in collectionDrawerList" :key="book.id != null ? book.id : book.hash" class="book-card-frame">
               <BookCard
                 :book="book"
@@ -997,6 +1003,12 @@ export default defineComponent({
       sortDirection_: 'desc',
       // collection
       drawerVisibleCollection: false,
+      // 绅士漫画合集抽屉:「先弹抽屉再加载」—— 打开瞬间是 true,章节/封面回来才置 false
+      collectionDrawerLoading: false,
+      // 侧栏返回栈的**深度**(响应式)。
+      // 栈本身是实例字段(_sideDetailNavStack,不进 data),computed 读不到它的变化 →
+      // 以前 sideDetailCanGoBack 算一次就永久缓存,箭头要么一直显示、要么永远不出现。
+      sideDetailNavDepth: 0,
       // 当前抽屉是不是「绅士漫画合集」模式(只是看 + 下载,没有增删成员那套)
       seriesDrawerMode: false,
       openCollectionTitle: undefined,
@@ -3764,6 +3776,7 @@ export default defineComponent({
       if (!book) return
       // 打开新书时清空返回栈(除非是从侧栏内部跳进来的 —— 那个走 onSideDetailOpenInPanel)
       this._sideDetailNavStack = []
+      this.sideDetailNavDepth = 0
       this.bookDetail = book
       this.detailPanelVisible = true
     },
@@ -3772,7 +3785,8 @@ export default defineComponent({
     //   用户要求:侧栏里点合集预览图应进侧栏;只有详情弹窗里点才进那本书的详情。
     // 侧栏「返回」按钮是否显示(有历史才显示)
     sideDetailCanGoBack () {
-      return Array.isArray(this._sideDetailNavStack) && this._sideDetailNavStack.length > 0
+      // 读的是 data 里的深度,不是 _sideDetailNavStack(后者非响应式,computed 不会重算)
+      return this.sideDetailNavDepth > 0
     },
     onSideDetailOpenInPanel (book) {
       if (!book) return
@@ -3782,6 +3796,7 @@ export default defineComponent({
         // 最多记 20 层,防止连点把栈撑爆
         this._sideDetailNavStack.push(cur)
         if (this._sideDetailNavStack.length > 20) this._sideDetailNavStack.shift()
+        this.sideDetailNavDepth = this._sideDetailNavStack.length
       }
       this.bookDetail = book
       this.detailPanelVisible = true
@@ -3792,6 +3807,7 @@ export default defineComponent({
       if (!Array.isArray(stack) || !stack.length) return false
       const prev = stack.pop()
       if (prev) this.bookDetail = prev
+      this.sideDetailNavDepth = stack.length
       return true
     },
     // 侧边详情里的「查看详情」:合集走合集详情(不写阅读历史),普通书照旧
@@ -4447,6 +4463,8 @@ export default defineComponent({
       if (!collection) return
       // 打开本地合集 = 退出「绅士漫画合集」模式(那边的增删按钮要回来)
       this.seriesDrawerMode = false
+      // 绅士漫画那边的加载态可能还挂着(用户中途去点了本地合集),必须一起清掉
+      this.collectionDrawerLoading = false
       this.drawerVisibleCollection = true
       this.recordPanelOpen('collection')
       // 老数据 / 被外部写坏的合集可能没有 list 字段:直接 .map 会抛错,
@@ -6737,6 +6755,17 @@ export default defineComponent({
       if (!book || !book.url) return
       if (this._seriesDrawerBusy) return
       this._seriesDrawerBusy = true
+      // ★ 先弹抽屉、再加载(用户要求):
+      //   以前要等「抓合集页 → 解析章节 → 逐话补封面」全做完才 setVisible,
+      //   绅士漫画那边站点慢的时候就是几秒没反应,像点了没生效。
+      //   现在点下去的这一刻先把空抽屉 + 标题摆出来(带 loading),数据回来再填。
+      this.seriesDrawerMode = true
+      this.openCollectionTitle = book.title || ''
+      this.openCollectionId = book.id || ''
+      this.openCollectionBookList = []
+      this.collectionDrawerList = []
+      this.collectionDrawerLoading = true
+      this.drawerVisibleCollection = true
       try {
         const host = String(book.url).replace(/^https?:\/\//i, '').split('/')[0] || 'www.wnacg.com'
         let html = await ipcRenderer.invoke('get-ex-webpage', { url: book.url, cookie: String(this.setting.wnacgCookie || '') })
@@ -6745,10 +6774,17 @@ export default defineComponent({
         }
         const detail = parseWnacgDetail(html || '', host)
         const chapters = (detail.series && detail.series.chapters) || []
-        if (chapters.length < 2) { this.openContentView(book); return }
-        const views = await this.buildSeriesViews(chapters)
+        if (chapters.length < 2) {
+          // 解析完才发现只有一话(不是合集):收起抽屉,按普通在线书打开
+          this.drawerVisibleCollection = false
+          this.seriesDrawerMode = false
+          this.openContentView(book)
+          return
+        }
         // 每话映射成一张「书」卡:字段和本地书同口径,BookCard 不用改
-        const cards = views.map((c, i) => ({
+        // ★ 先不补封面就把卡片铺出来(标题/话号/链接都已经有),封面在后台慢慢补 ——
+        //   卡片是同一批对象引用,补到 coverPath 时界面就地更新,不用整块重建。
+        const cards = chapters.map((c, i) => ({
           id: 'wnacg-ch:' + (c.chid || i),
           online: true,
           site: 'wnacg',
@@ -6769,15 +6805,32 @@ export default defineComponent({
           status: 'tagged',
           mark: false,
         }))
-        this.seriesDrawerMode = true
-        this.openCollectionTitle = book.title || ''
-        this.openCollectionId = book.id || ''
         this.openCollectionBookList = cards
         this.collectionDrawerList = cards.slice()
-        this.drawerVisibleCollection = true
+        this.collectionDrawerLoading = false
+        // 封面/页数(每话一页,并发 3):回来以后就地补到卡片上。
+        // ⚠ 封面失败不能连累已经铺好的卡片 —— 单独兜住,吞掉错误。
+        try {
+          const views = await this.buildSeriesViews(chapters)
+          const byUrl = new Map((views || []).map(v => [v && v.url, v]))
+          for (const card of cards) {
+            const v = byUrl.get(card.url)
+            if (!v) continue
+            if (v.coverPath) card.coverPath = v.coverPath
+            if (v.pageCount) {
+              card.pageCount = v.pageCount
+              card.filecount = v.pageCount
+            }
+          }
+          this.collectionDrawerList = cards.slice()
+        } catch (e) { /* 封面补不上就空着,不打扰 */ }
       } catch (e) {
+        // 抓页面失败:抽屉收起来(别留一个永远转圈的壳),照旧给错误提示
+        this.drawerVisibleCollection = false
+        this.seriesDrawerMode = false
         this.printMessage('error', this.$t('m.wnacgFailed') + ': ' + String((e && e.message) || e))
       } finally {
+        this.collectionDrawerLoading = false
         this._seriesDrawerBusy = false
       }
     },
@@ -8757,6 +8810,14 @@ html.theme-custom
     padding: 0 8px 8px
   .collection-drawer-empty
     margin: auto
+    font-size: 13px
+    color: var(--el-text-color-secondary)
+  // 绅士漫画合集:抽屉已经弹出来、章节还在加载
+  .collection-drawer-loading
+    margin: auto
+    display: flex
+    align-items: center
+    gap: 8px
     font-size: 13px
     color: var(--el-text-color-secondary)
 

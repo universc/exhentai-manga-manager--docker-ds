@@ -6,16 +6,22 @@
     @close="exitEditMode"
   >
     <!-- 返回:从合集预览图点进来的书,可以退回合集详情。
-         用户要求放在 ✕ 左边;没有可返回的历史时自动隐藏。
-         (el-dialog 的 ✕ 在 header 右上角,这里用绝对定位贴在它左边) -->
-    <el-button
-      v-if="canNavigateBack"
-      class="detail-nav-back"
-      size="default"
-      text
-      :title="$t('m.goBack')"
-      @click="navigateBack"
-    >←</el-button>
+         用户要求放在 ✕ 左边、与 ✕ 同一水平线;没有可返回的历史时自动隐藏。
+         ★ 必须渲染在 #header 插槽里:以前写在默认插槽(即 body)里,虽然也是 position:absolute,
+           但定位基准是 .el-dialog,而 ✕(.el-dialog__headerbtn)的基准是 .el-dialog__header ——
+           header 有内边距,于是箭头比 ✕ 高出一截、位置也对不上(用户截图)。
+           放进 header 后两者共用同一个定位基准,天然同排、对齐。 -->
+    <template #header>
+      <el-button
+        v-if="canNavigateBack"
+        class="detail-nav-back"
+        text
+        :title="$t('m.goBack')"
+        @click="navigateBack"
+      >
+        <el-icon :size="20"><ArrowLeft /></el-icon>
+      </el-button>
+    </template>
     <el-row :gutter="20" class="book-detail-card">
       <el-col :span="6">
         <!-- 标题:与封面同宽居中显示(与图片、按钮对齐) -->
@@ -562,7 +568,7 @@ import { useI18n } from 'vue-i18n'
 import { ElMessageBox, ElMessage } from 'element-plus'
 import { CaretRight20Regular, CaretLeft20Regular } from '@vicons/fluent'
 import { BookmarkTwotone } from '@vicons/material'
-import { Loading, Download, Plus, Close, Delete, Refresh } from '@element-plus/icons-vue'
+import { Loading, Download, Plus, Close, Delete, Refresh, ArrowLeft } from '@element-plus/icons-vue'
 import { nanoid } from 'nanoid'
 import he from 'he'
 import * as linkify from 'linkifyjs'
@@ -1338,9 +1344,15 @@ const enrichOnlineBook = async (book) => {
     previewTotal.value = Math.max(pages, firstThumbs.length)
     previewRawTotal.value = previewTotal.value
     setPreviewThumbnails(firstThumbs, book && book.id)
-    // ⚠ 游标:详情页给的是 ?p=1 那一批(第 1 页),所以从第 2 页开始续拉,不再白拉一次重复页(A7);
-    //   但**绝不能把它写回 1** —— 侧栏可能已经翻到第 N 页,归 1 会让它把看过的页全部重拉一遍。
-    book.thumbPageCursor = Math.max(2, Number(book.thumbPageCursor) || 0)
+    // ★ 游标口径:EH 的分页 ?p 是 **0 起算** 的 ——
+    //   页码 1 = 详情页本身(无 ?p),页码 2 = ?p=1,页码 3 = ?p=2 …(见详情页里 ptt 分页条)。
+    //   详情页自带的这 20 张就是「第 1 页」,所以接着要拉的是 ?p=1,**不是 ?p=2**。
+    //   以前这里写成 Math.max(2, …) 是错的:会整段跳过第 2 页(第 21~40 页),
+    //   表现就是「前 20 页有图、中间一片空、剩下几页又有图」。
+    //   ?p=1 偶尔会和详情页那批重复,但重复由下面的 thumbEmptyStreak(连拉 2 页无进展才停)兜住,
+    //   重拉一页的代价远小于漏掉一整页。
+    //   仍然不把它写回 1:侧栏可能已经翻到第 N 页,归 1 会让它把看过的页全部重拉一遍。
+    book.thumbPageCursor = Math.max(1, Number(book.thumbPageCursor) || 0)
     nextThumbPage = book.thumbPageCursor
     seenThumbHrefs = new Set(firstThumbs.map(t => t && t.href).filter(Boolean))
     thumbEmptyStreak = 0
@@ -1648,7 +1660,8 @@ const primePreview = (id) => {
       if (!isWnacgUrl(b.url)) {
         previewTotal.value = Math.max(Number(b.pageCount) || 0, previewItems.value.length)
         previewRawTotal.value = previewTotal.value
-        nextThumbPage = Math.max(2, Number(b.thumbPageCursor) || 0)
+        // ?p 0 起算:详情页那批是第 1 页,下一批是 ?p=1(见 enrichOnlineBook 的说明)
+        nextThumbPage = Math.max(1, Number(b.thumbPageCursor) || 0)
         seenThumbHrefs = new Set(b.thumbnails.map(th => th && th.href).filter(Boolean))
         thumbEmptyStreak = 0
         thumbsExhausted = previewTotal.value <= previewItems.value.length

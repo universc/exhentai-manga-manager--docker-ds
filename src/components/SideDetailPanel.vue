@@ -7,18 +7,21 @@
     <div class="detail-panel-header">
       <span class="detail-panel-title">{{ $t('m.sideDetailTitle') }}</span>
       <span class="detail-panel-actions">
-        <el-button v-if="book.online" size="small" text :icon="MdRefresh" :title="$t('m.sideDetailRefresh')" :loading="detailLoading" @click="refreshDetail"></el-button>
+        <el-button v-if="book.online" size="small" text :icon="Refresh" :title="$t('m.sideDetailRefresh')" :loading="detailLoading" @click="refreshDetail"></el-button>
         <!-- 返回:紧挨 ✕(用户要求「靠近 X 号」),只要箭头不要文字;
-             只有能返回时(canNavigateBack)才出现。 -->
+             只有能返回时(canNavigateBack)才出现。
+             ★ 刷新/返回/关闭统一用同一套 Element 图标(Refresh / ArrowLeft / Close)+ 18px,
+               以前刷新是 vicons 的粗描边图标、← 与 ✕ 是字体字符,三者粗细/大小/基线都不一致。 -->
         <el-button
           v-if="canNavigateBack"
           size="small"
           text
           class="detail-panel-back"
+          :icon="ArrowLeft"
           :title="$t('m.goBack')"
           @click="emit('navigate-back')"
-        >←</el-button>
-        <el-button size="small" text class="detail-panel-close" :title="$t('m.close')" @click="$emit('close')">✕</el-button>
+        ></el-button>
+        <el-button size="small" text class="detail-panel-close" :icon="Close" :title="$t('m.close')" @click="$emit('close')"></el-button>
       </span>
     </div>
     <div class="detail-panel-body" v-if="book.id">
@@ -413,9 +416,8 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import ContextMenu from '@imengyu/vue3-context-menu'
 // 与阅读器同一套「图片右键菜单」(共享模块,见 src/imageContextMenu.js)
 import { buildImageContextMenuItems, imageObjectFromPreview, refreshPreviewItem } from '../imageContextMenu.js'
-import { Loading, View, Download, Star, Link, FolderOpened, Edit, Hide, Refresh, Delete, ChatDotSquare, FolderDelete, Plus, Close } from '@element-plus/icons-vue'
+import { Loading, View, Download, Star, Link, FolderOpened, Edit, Hide, Refresh, Delete, ChatDotSquare, FolderDelete, Plus, Close, ArrowLeft } from '@element-plus/icons-vue'
 import { MdAttach, MdSearch } from '@vicons/ionicons4'
-import { MdRefresh } from '@vicons/ionicons4'
 import { storeToRefs } from 'pinia'
 import { useAppStore } from '../pinia.js'
 import { parseGalleryDetail, mergeDetailIntoBook, mergeThumbLists, ehImageSrc, fetchGalleryThumbsPage } from '../ehOnline.js'
@@ -1942,11 +1944,14 @@ const refreshDetail = async () => {
     if (detail.ok) {
       const prevThumbs = (bookDetail.value && bookDetail.value.thumbnails) || []
       Object.assign(bookDetail.value, mergeDetailIntoBook(bookDetail.value, detail))
-      // 缩略图合并 + 游标:详情页给的是 ?p=1 那一批,所以从第 2 页续拉;
-      // 但绝不能把游标写回 1,否则侧栏/弹窗已经翻过的页会被重拉一遍(D2/A7)。
+      // 缩略图合并 + 游标:EH 的 ?p 是 0 起算的(页码 1 = 详情页本身,页码 2 = ?p=1),
+      // 详情页自带的 20 张就是第 1 页 → 下一批要拉的是 ?p=1。
+      // 以前这里写成 Math.max(2, …) 会整段跳过第 2 页(第 21~40 页),
+      // 表现就是「前 20 页有图、中间空、尾页又有图」。
+      // 仍然不把游标写回 1,否则侧栏/弹窗已经翻过的页会被重拉一遍(D2/A7)。
       if ((detail.thumbnails || []).length) {
         bookDetail.value.thumbnails = mergeThumbLists(detail.thumbnails || [], prevThumbs)
-        bookDetail.value.thumbPageCursor = Math.max(2, Number(bookDetail.value.thumbPageCursor) || 0)
+        bookDetail.value.thumbPageCursor = Math.max(1, Number(bookDetail.value.thumbPageCursor) || 0)
       }
       // 详情页的雪碧缩略图 → 侧栏预览(走统一入口:增量追加 + 去重,避免与 watch 重复写入)
       if ((detail.thumbnails || []).length) syncOnlinePreview()

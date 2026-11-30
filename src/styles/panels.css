@@ -1682,45 +1682,34 @@
 }
 
 /* =============================================================================
- * 侧边详细信息:关闭按钮 ✕ 加大
- * 原来用默认小号文字按钮,字形只有 12px 左右,贴在一排小图标最右边几乎看不见。
- * 现在给固定 30px 的点击区 + 18px 字形,和旁边的刷新按钮对齐但不显小。
+ * 侧边详细信息:头部三个按钮(刷新 / 返回 / 关闭)统一尺寸
+ * 以前:刷新是 el-button 自带的 14px 图标,← 和 ✕ 是 17~18px 的字符 ——
+ * 三者大小不一,而且文字箭头的基线会偏上,看起来没和 ✕ 居中(用户截图)。
+ * 现在:统一 30×30 点击区 + 18px 图标;返回也换成 ArrowLeft 图标(不再用「←」字符)。
  * ========================================================================== */
-.detail-panel .detail-panel-header .detail-panel-actions .detail-panel-close {
+.detail-panel .detail-panel-header .detail-panel-actions .el-button {
     width: 30px;
     height: 30px;
     min-width: 30px;
     padding: 0;
     margin: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
     font-size: 18px;
     line-height: 1;
     color: var(--emm-text-2);
     border-radius: 4px;
 }
-.detail-panel .detail-panel-header .detail-panel-actions .detail-panel-close:hover {
+.detail-panel .detail-panel-header .detail-panel-actions .el-button .el-icon {
+    font-size: 18px;
+}
+.detail-panel .detail-panel-header .detail-panel-actions .el-button:hover {
     color: var(--emm-text-1);
     background: var(--el-fill-color-light);
 }
-
-/* ==========================================================================
- * 详情界面 / 侧边详情的「返回」按钮(用户要求)
- *   · 只要箭头,不要文字
- *   · 与 ✕ 同尺寸、同一水平线对齐
- *   · 只有能返回时才显示(v-if 已控制)
- * ========================================================================== */
+.detail-panel .detail-panel-header .detail-panel-actions .detail-panel-close,
 .detail-panel .detail-panel-header .detail-panel-actions .detail-panel-back {
-    width: 30px;
-    height: 30px;
-    min-width: 30px;
-    padding: 0;
-    margin: 0;
-    font-size: 17px;
-    line-height: 1;
-    color: var(--emm-text-2);
-    border-radius: 4px;
-    /* 靠近 ✕:与刷新按钮同组,gap 由 .detail-panel-actions 的 2px 控制 */
-}
-.detail-panel .detail-panel-header .detail-panel-actions .detail-panel-back:hover {
-    color: var(--emm-text-1);
-    background: var(--el-fill-color-light);
+    /* 尺寸统一在上面的 .el-button 规则里,这里只保留语义化的类名 */
+    flex: none;
 }
