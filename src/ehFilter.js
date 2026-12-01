@@ -36,6 +36,20 @@ export const EH_FILTER_STORE_KEY = 'emmEhFilter'
 // 混在按库快照里 → 切库时被另一个库的旧快照整份盖掉 → 用户看到「保存不了 / 时有时无」。
 export const EH_BLACKLIST_STORE_KEY = 'emmEhBlacklist'
 
+// 自愈是否已经做过一次(标记要落盘,不能只用内存 flag):
+// 用户把黑名单**删空**后,别的库的旧快照里还留着词条 → 下次启动全局又为空,
+// 若每次都重跑并集,被删掉的词条会反复被捞回来。标记只在「真的合并过」时写,
+// 没合并(全局本来有 / 快照全空)不写,否则以后升级永远不再自愈。
+const EH_BLACKLIST_HEALED_KEY = 'emmEhBlacklistHealed'
+
+// 标签归一化,只做四件事:小写、下划线转空格、连续空白压一个、去首尾。
+// 黑名单的匹配与去重共用这一个口径 —— 'Full_Color' / ' FULL  COLOR ' / 'full color' 是同一条。
+export const normTag = (s) => String(s || '').replace(/_/g, ' ').replace(/\s+/g, ' ').trim().toLowerCase()
+
+// 筛选对象里「不是类别」的保留字段。逐本书调用,所以提到模块级,不要在 ehFilterMatch 里新建 Set。
+const FILTER_RESERVED_KEYS = new Set(['keyword', 'language', 'pageAtLeast', 'pageAtMost',
+  'minimumRating', 'expunged', 'torrents', 'blacklist', 'blacklistEnabled'])
+
 // 黑名单字段的补齐:只认这两个字段,其余一律丢掉。
 // ★老版本没有 blacklistEnabled:字段缺失时按「有内容 = 启用」推断,
 //   绝不能默认 false 把老用户本来在生效的黑名单全放出来。
@@ -54,7 +68,50 @@ export const saveGlobalBlacklist = (v) => {
   } catch (e) { /* 隐私模式等写不了就算了,只是不记忆 */ }
 }
 
+// ★为什么需要自愈:1.18.x 起用户的黑名单实际活在「按库快照」emmEhFilter:<库> 里,
+//   而全局键一旦被写成空值(老版本迁移时必然写一次),overlayGlobalBlacklist 就会用空值
+//   覆盖所有来源 —— 词条全丢且**不可自愈**。所以首次读取全局键时,若它是空的,
+//   就把所有按库快照的黑名单取并集合并回来。只做一次(落盘标记 + 模块级 flag)、只增不减。
+let blacklistHealed = false
+export const healGlobalBlacklist = () => {
+  if (blacklistHealed) return
+  blacklistHealed = true
+  try {
+    if (localStorage.getItem(EH_BLACKLIST_HEALED_KEY)) return   // 跨会话已自愈过:不再重跑,免把用户删空的词条捞回来
+    let cur = normalizeBlacklist(null)
+    try { cur = normalizeBlacklist(JSON.parse(localStorage.getItem(EH_BLACKLIST_STORE_KEY) || 'null')) } catch (e) { /* 坏了当作空 */ }
+    if (cur.blacklist) return                       // 已有内容:只增不减,不再动用户的词条
+    const terms = []
+    const seen = new Set()
+    let enabled = false
+    let keys = []
+    try { keys = Object.keys(localStorage) } catch (e) { keys = [] }
+    for (const k of keys) {
+      if (!k.startsWith(EH_FILTER_STORE_KEY + ':')) continue
+      let snap = null
+      try { snap = JSON.parse(localStorage.getItem(k) || 'null') } catch (e) { continue }
+      const n = normalizeBlacklist(snap)
+      if (n.blacklistEnabled) enabled = true
+      for (const t of n.blacklist.split(/[,，、]+/).map(s => s.trim()).filter(Boolean)) {
+        const key = normTag(t)
+        if (!key || seen.has(key)) continue
+        seen.add(key)
+        terms.push(t)                               // 保留首次出现的原写法
+      }
+    }
+    if (!terms.length) return
+    saveGlobalBlacklist({ blacklist: terms.join(','), blacklistEnabled: enabled })
+    localStorage.setItem(EH_BLACKLIST_HEALED_KEY, '1')          // 只有真合并了才留标记
+    console.log('[filter] 黑名单自愈合并', terms.length, '条')
+  } catch (e) {
+    // 隐私模式等 localStorage 不可用:内存内照常工作,不把异常抛到界面
+    console.warn('[filter] 黑名单自愈失败', (e && e.message) || e)
+  }
+}
+
 export const loadGlobalBlacklist = () => {
+  // 自愈必须在读之前:全局键已经被写成空值时,只有并集能把词条救回来
+  healGlobalBlacklist()
   try {
     const raw = localStorage.getItem(EH_BLACKLIST_STORE_KEY)
     if (raw) return normalizeBlacklist(JSON.parse(raw))
@@ -95,10 +152,8 @@ const normalize = (raw) => {
   //   key 可能是任意类别值,不在 EH_FILTER_CATEGORIES 里)。
   //   以前这里只遍历 EH 常量,动态 key 会被整个丢掉 ——
   //   于是用户点「AI图集」这类按钮,apply 之后 normalize 一过就没了 → 点了不生效。
-  const RESERVED = new Set(['keyword', 'language', 'pageAtLeast', 'pageAtMost',
-    'minimumRating', 'expunged', 'torrents', 'blacklist', 'blacklistEnabled'])
   for (const k of Object.keys(raw)) {
-    if (RESERVED.has(k)) continue
+    if (FILTER_RESERVED_KEYS.has(k)) continue
     if (EH_FILTER_CATEGORIES.some(c => c.key === k)) continue
     if (typeof raw[k] !== 'boolean') continue
     out[k] = raw[k]
@@ -150,11 +205,10 @@ export const addTagToBlacklist = (tag) => {
   const name = String(tag || '').trim()
   const cfg = loadEhFilter()
   if (!name) return { changed: false, blacklist: cfg.blacklist, blacklistEnabled: !!cfg.blacklistEnabled }
-  // 比较用的归一化:只把连续空白压成一个空格 + 去首尾 + 小写,让 '  FULL  COLOR  ' 与 'Full Color' 视为同一条。
+  // 比较用的归一化与 ehFilterMatch 同一口径(normTag),让 '  FULL  COLOR  ' 与 'Full Color' 视为同一条。
   // 写入仍用 name(只 trim 首尾的原写法):大小写与内部空白都保留用户输入的样子。
-  const norm = (s) => String(s || '').replace(/\s+/g, ' ').trim().toLowerCase()
   const terms = String(cfg.blacklist || '').split(/[,，、]+/).map(s => s.trim()).filter(Boolean)
-  const exists = terms.some(s => norm(s) === norm(name))
+  const exists = terms.some(s => normTag(s) === normTag(name))
   if (!exists) terms.push(name)
   cfg.blacklist = terms.join(',')
   saveEhFilter(cfg)
@@ -191,39 +245,27 @@ export const ehFilterActive = (f) => {
 // 黑名单拆分结果按「筛选对象」缓存(WeakMap:筛选条件一换就是新对象,旧的自然回收)
 const blacklistCache = new WeakMap()
 
-// 本地列表的就地过滤(分类按 EH 的同名分类;没有分类的书按 Misc 算,与 EH 把杂项叫 Misc 一致)。
+// 本地列表的就地过滤(分类按 EH 的同名分类)。
 // ⚠️ 逐本书调用,传入的 f 必须是 normalizeEhFilter() 过的(不再在这里重复 normalize)。
 export const ehFilterMatch = (f, book) => {
   const x = f
   if (!book) return false
-  // ★ 类别筛选:支持「动态类别」。
-  //   本地库的类别按钮是由已有标签生成的,key 可能是任意类别值(如 'AI图集'),
-  //   不一定在 EH_FILTER_CATEGORIES 里。以前只认 EH 的 10 个 key:
-  //       const enabled = EH_FILTER_CATEGORIES.filter(c => x[c.key])
-  //   于是点上「AI图集」这类动态按钮,model['AI图集'] 变了但这里读不到 → 点了没反应。
-  //   现在:把「被关掉的类别」和「被勾上的额外类别」都从 x 里读出来,统一按名字比。
-  const isCatKey = (k) => {
-    if (Object.prototype.hasOwnProperty.call(x, k) === false) return false
-    if (k === 'keyword' || k === 'language' || k === 'pageAtLeast' || k === 'pageAtMost' ||
-        k === 'minimumRating' || k === 'expunged' || k === 'torrents' ||
-        k === 'blacklist' || k === 'blacklistEnabled') return false
-    return true
-  }
-  const catKeys = Object.keys(x).filter(isCatKey)
+  // ★ 类别只做「排除」:只排除「book.category 精确命中某个被显式取消勾选的类别键/类别名」的书。
+  //   以前是「必须命中已勾类别才保留」的强判定 —— 上次会话/上一个库残留的 false 键(如 {'同人志': false})
+  //   会让没有该分类的库里所有书都不命中而整批消失;book.category 为空还会被当成 misc 强判。
+  //   现在 book.category 为空 = 没有类别信息,不做类别判定。
+  const catKeys = Object.keys(x).filter(k => !FILTER_RESERVED_KEYS.has(k) && typeof x[k] === 'boolean')
   if (catKeys.length) {
-    const onKeys = catKeys.filter(k => x[k])
-    const allOn = onKeys.length === catKeys.length
-    if (!allOn) {
-      const cat = String(book.category || '').trim().toLowerCase() || 'misc'
-      // 命中的判定:key 本身(动态值)或 EH 分类名 任一对上即可
-      const hit = catKeys.some(k => {
-        if (!x[k]) return false
-        const kl = String(k).toLowerCase()
-        if (kl === cat) return true
+    const cat = String(book.category || '').trim().toLowerCase()
+    if (cat) {
+      // 两种命中口径沿用旧实现:动态类别按 key 原值比,EH 10 类再比一次英文分类名
+      const excluded = catKeys.some(k => {
+        if (x[k]) return false
+        if (String(k).toLowerCase() === cat) return true
         const eh = EH_FILTER_CATEGORIES.find(c => c.key === k)
         return !!(eh && String(eh.name).toLowerCase() === cat)
       })
-      if (!hit) return false
+      if (excluded) return false
     }
   }
   if (x.language) {
@@ -237,28 +279,30 @@ export const ehFilterMatch = (f, book) => {
   if (x.pageAtLeast != null && Number(book.pageCount || 0) < x.pageAtLeast) return false
   if (x.pageAtMost != null && Number(book.pageCount || 0) > x.pageAtMost) return false
   if (x.minimumRating > 1 && Number(book.rating || 0) < x.minimumRating) return false
-  // 黑名单标签:命中任意一条就整本排除(标签名大小写不敏感;多词标签按「每个词都出现」匹配)
+  // 黑名单标签:命中任意一条就整本排除
   // ⚠ 校验点①:总开关关掉时整段跳过 —— 黑名单里写什么都不参与过滤
   if (x.blacklistEnabled && x.blacklist) {
     // 拆分结果缓存:列表里几千本书逐本调用,不要每次都 split
     let terms = blacklistCache.get(x)
     if (!terms) {
-      terms = x.blacklist.split(/[,，、]+/).map(t => t.trim().toLowerCase()).filter(Boolean)
-      if (!terms.length) terms = [String(x.blacklist).toLowerCase()]
+      terms = x.blacklist.split(/[,，、]+/).map(t => normTag(t)).filter(Boolean)
+      if (!terms.length) terms = [normTag(x.blacklist)]
       blacklistCache.set(x, terms)
     }
-    const texts = []
+    // ★为什么必须整标签精确匹配(不是子串):拉黑 color 会命中 watercolor / multicolor print,
+    //   把用户没想排的书一起藏了;多词词条也只能匹配「同一个标签」,不能靠 full + color 两个标签拼出来。
+    const hitTerm = (t) => {
+      const n = normTag(t)
+      return !!n && terms.includes(n)
+    }
     const tags = (book.tags && typeof book.tags === 'object') ? book.tags : {}
     for (const k of Object.keys(tags)) {
       const arr = tags[k]
-      if (Array.isArray(arr)) for (const t of arr) texts.push(String(t).toLowerCase())
+      if (!Array.isArray(arr)) continue
+      if (arr.some(hitTerm)) return false
     }
-    if (book.category) texts.push(String(book.category).toLowerCase())
-    const hit = terms.some(term => {
-      const words = term.split(/\s+/).filter(Boolean)
-      return texts.some(t => words.every(w => t.includes(w)))
-    })
-    if (hit) return false
+    // 保留既有「命中 category」能力(有的书分类只写在 category 上),同样精确
+    if (hitTerm(book.category)) return false
   }
   return true
 }

@@ -3740,7 +3740,9 @@ const onMangaImageContextMenu = (e, image) => {
           receiveThumbnailList.value = receiveThumbnailList.value.filter(item => item.id !== image.id)
           emit('rescanBook', bookDetail.value)
           const isArchive = bookDetail.value.type === 'zip' || bookDetail.value.type === 'archive'
-          printMessage('success', t(isArchive ? 'c.imageDeletedWithBackup' : 'c.imageTrashed'))
+          // 提示带对象名:用户才知道删掉的是哪张图(成功提示只由渲染端播报)
+          const name = image.relativePath || String(image.absolutePath || image.path || '').split(/[\\/]/).pop()
+          printMessage('success', t(isArchive ? 'c.imageDeletedWithBackup' : 'c.imageTrashed', { name }))
         } else {
           printMessage('error', t('c.deleteImageError') + ((deleteResult && deleteResult.error) ? ':' + deleteResult.error : ''))
         }

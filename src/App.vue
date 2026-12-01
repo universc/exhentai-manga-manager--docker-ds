@@ -726,7 +726,7 @@ import { ArrowTrendingLines20Filled, Collections24Regular, Search32Filled, Save1
 import { MdShuffle, MdRefresh, MdSync, MdCodeDownload, MdExit, MdBook, MdColorPalette, MdFolderOpen, MdCloudDone, MdPhonePortrait, MdTabletPortrait, MdDesktop, MdFunnel, MdTrash, MdCloudDownload, MdPlay, MdPause } from '@vicons/ionicons4'
 import { TreeViewAlt, CicsSystemGroup, Catalog } from '@vicons/carbon'
 
-import { getWidth, fetchRecentReadRecords, removeReadRecord, clearReadRecords, isContextMenuItemEnabled, sortContextMenuItems, mergeContextMenuOptions, applyCustomTheme, applyFavicon, applyCoverStyle, applyAppName, defaultToolbarButtons, ensureToolbarButtons, insertMissingToolbarItems, TOOLBAR_NEW_ITEMS, TOOLBAR_ALWAYS_ITEMS, clearCustomTheme, applyPixelTheme, toAssetUrl, parsePageSizes, tagDisplayName, tagColorOf, galleryCategoryName as galleryCategoryNameOf, tagDisplayPrefix as tagDisplayPrefixOf, retryBookCover, compareCollectionBooks, defaultUiSettings, collectionMemberKey, collectionMemberKeys } from './utils.js'
+import { getWidth, fetchRecentReadRecords, readRecordSite, removeReadRecord, clearReadRecords, isContextMenuItemEnabled, sortContextMenuItems, mergeContextMenuOptions, applyCustomTheme, applyFavicon, applyCoverStyle, applyAppName, defaultToolbarButtons, ensureToolbarButtons, insertMissingToolbarItems, TOOLBAR_NEW_ITEMS, TOOLBAR_ALWAYS_ITEMS, clearCustomTheme, applyPixelTheme, toAssetUrl, parsePageSizes, tagDisplayName, tagColorOf, galleryCategoryName as galleryCategoryNameOf, tagDisplayPrefix as tagDisplayPrefixOf, retryBookCover, compareCollectionBooks, defaultUiSettings, collectionMemberKey, collectionMemberKeys } from './utils.js'
 import { extractCoverColors, pixelateToDataUrl } from './cover-color.js'
 // 内置的默认像素底图(构建后会变成带 hash 的资源 URL)
 import pixelDefaultBg from './assets/pixel-default-bg.png'
@@ -758,7 +758,7 @@ import { EH_ONLINE_ID, hasEhCookies, ehHost, ehListUrl, parseGalleryList, parseG
 import { prepareSprite } from './ehSprite.js'
 import { WNACG_ONLINE_ID, WNACG_SECTIONS, wnacgHost, wnacgSectionUrl, parseWnacgList, wnacgToBook, isWnacgUrl,
   parseWnacgShelf, parseWnacgFavDialog, wnacgAidOf, findWnacgFavDel, extractWnacgAdSlot, wnacgImageSrc, WNACG_RANK_SECTIONS, WNACG_RANK_PERIODS, WNACG_CATE_BADGE, wnacgIsRankSection, extractWnacgFavClasses, wnacgHtmlLooksBroken, wnacgParentCategory, wnacgIsSeriesCategory, parseWnacgChapterCover, parseWnacgDetail } from './wnacgOnline.js'
-import { loadEhFilter, saveEhFilter, ehFilterActive as ehFilterIsActive, ehFilterMatch, ehFilterParams, normalizeEhFilter, overlayGlobalBlacklist } from './ehFilter.js'
+import { loadEhFilter, saveEhFilter, ehFilterActive as ehFilterIsActive, ehFilterMatch, ehFilterParams, normalizeEhFilter, overlayGlobalBlacklist, EH_FILTER_CATEGORIES } from './ehFilter.js'
 
 import { mapWritableState, mapActions } from 'pinia'
 import { useAppStore } from './pinia.js'
@@ -861,7 +861,9 @@ export default defineComponent({
       wnacgSection: (() => {
         try {
           const saved = localStorage.getItem('emmWnacgSection') || 'update'
-          // 只认菜单里真实存在的版块(分类 / 排行两套都算),老版本/手改的脏值一律回到「更新」
+          // 只认菜单里真实存在的版块(分类 / 排行两套都算),老版本/手改的脏值一律回到「更新」。
+          // ★「历史」故意不在 known 里:它是视图,永远不写 emmWnacgSection,
+          //   它自己的记忆由排序槽 emmSortState:<来源> 承担(U-07)。
           const known = WNACG_SECTIONS.some(sec => sec.id === saved || (sec.children || []).some(c => c.id === saved))
             || wnacgIsRankSection(saved)
           return known ? saved : 'update'
@@ -1398,6 +1400,9 @@ export default defineComponent({
       const fullOrder = insertMissingToolbarItems(composed)
       // 只读账户:隐藏写操作类按钮(扫描/批量元数据/合集编辑/标签编辑),服务端同样会拦截
       const viewerBlock = new Set(['manualScan', 'incrementalScan', 'batchMetadata', 'manage'])
+      // 在线来源(EH 在线 / 绅士漫画)下这 5 个入口点了没意义:本地库专属能力。
+      // 只影响渲染,不动 setting.toolbarButtons/toolbarButtonOrder(设置页看到的是用户配置)。
+      const onlineBlock = new Set(['manage', 'tagAnalysis', 'batchMetadata', 'viewerSwitch', 'folderTree'])
       // ⚠️ 搜索框/搜索按钮/排序框不是 toolbarButtonMap 里的普通按钮(模板里各有一段 v-if 分支),
       //    不能被 map[id] 判空挡掉,必须单独放行
       // ⚠️ 模板分支类按钮(不在 toolbarButtonMap 里)必须在这里放行,否则会被 map[id] 判空挡掉 ——
@@ -1406,6 +1411,8 @@ export default defineComponent({
       return fullOrder.filter(id => {
         // 常驻元素(设置按钮)不参与「显示/隐藏」判断,永远显示
         if (!TOOLBAR_ALWAYS_ITEMS.includes(id) && !enabledButtons.includes(id)) return false
+        // 在线来源:本地专属入口整条隐藏(⋯ 溢出菜单读的是同一个列表,自动一起消失)
+        if (this.onlineActive && onlineBlock.has(id)) return false
         if (plainItems.has(id)) return true
         return !!map[id] && !(this.viewerRole && viewerBlock.has(id))
       })
@@ -1485,9 +1492,15 @@ export default defineComponent({
     wnacgSectionOptions () {
       const base = this.wnacgRankMode ? WNACG_RANK_SECTIONS : WNACG_SECTIONS
       // 我的书架下面挂账号的书架分类(登录后自动拉取)
-      return base
-        .map(sec => sec.id === 'shelf' ? { ...sec, children: this.wnacgShelfChildren } : sec)
-        .concat(this.wnacgUserSections)
+      const list = base.map(sec => sec.id === 'shelf' ? { ...sec, children: this.wnacgShelfChildren } : sec)
+      // 「历史」是视图不是站点版块(D-07):只出现在正常版块菜单里,排行模式没有;
+      // 紧挨「我的书架」正上方,且不挂子项/「+」
+      if (!this.wnacgRankMode) {
+        const i = list.findIndex(s => s.id === 'shelf')
+        const hist = { id: 'history', label: this.$t('m.recentReadOnly'), kind: 'history' }
+        i >= 0 ? list.splice(i, 0, hist) : list.push(hist)
+      }
+      return list.concat(this.wnacgUserSections)
     },
     wnacgShelfChildren () {
       const list = [{ id: 'shelf', label: '全部' }]
@@ -1640,14 +1653,15 @@ export default defineComponent({
       get () { return this.sortDirection_ },
       set (val) {
         this.sortDirection_ = val
-        localStorage.setItem('sortDirection', val)
+        this.saveSortState()
       }
     },
     // 排序下拉显示的基础值(不含方向;方向由箭头单独切换)
     sortBaseValue: {
       get () {
-        // 紳士漫畫:下拉顶部那组是站点版块(更新/同人志/…),显示当前版块
-        if (this.wnacgActive) return 'wnacg:' + this.wnacgSection
+        // 紳士漫畫:下拉顶部那组是站点版块(更新/同人志/…),显示当前版块;
+        // 「历史」是视图不是版块,必须单独判,否则会被显示成当前版块
+        if (this.wnacgActive) return this.sortValue === 'recentRead' ? 'wnacg:history' : 'wnacg:' + this.wnacgSection
         if (!this.sortValue) return ''
         const reverseMap = {
           addAscend: 'addTime', addDescend: 'addTime',
@@ -1666,6 +1680,13 @@ export default defineComponent({
         // 紳士漫畫版块:换栏目 = 清空列表重拉(与站点导航一个语义)
         if (String(val).startsWith('wnacg:')) {
           const section = String(val).slice(6)
+          // 「历史」是本地数据视图(D-07):走现有历史渲染,不发站点请求、不清列表、
+          // 绝不写 emmWnacgSection(它不是版块,写进去下次启动会被当成脏值)
+          if (section === 'history') {
+            if (this.sortValue === 'recentRead') return
+            this.handleSortChange('recentRead', this.bookList)
+            return
+          }
           // 换版块 = 离开搜索:站点搜索不分分类,带着搜索词选版块会变成「搜索该词」,
           // 结果每个版块都一样(用户看到的「打开的全是同人志/汉化」就是它)
           const hadQuery = !!(this.onlineQuery || this.searchString || this.filterAppliedKeyword)
@@ -1675,10 +1696,16 @@ export default defineComponent({
             this.searchTyping = ''
             this.filterAppliedKeyword = ''
           }
-          if (section === this.wnacgSection && this.onlineItems.length && !hadQuery) return
+          // 同版块不重复拉(除非正要离开历史视图:那时必须重新取一次该版块的列表)
+          if (section === this.wnacgSection && this.onlineItems.length && !hadQuery && this.sortValue !== 'recentRead') return
+          // 从「历史」切到真实版块:必须先换掉 sortValue,否则列表回来后 bookList watcher
+          // 会按 recentRead 再把它渲染成历史(用户看到的就是「点了更新没反应」)
+          if (this.sortValue === 'recentRead') this.sortValue = 'postDescend'
           this.wnacgSection = section
           try { localStorage.setItem('emmWnacgSection', section) } catch (e) { /* 忽略 */ }
           this.setting.wnacgSection = section
+          // 版块也是「当前排序」的一部分:显式落盘,别依赖 bookList 引用变化间接触发
+          this.saveSortState()
           this.clearOnlineListForReload()
           this.loadOnlineList(true)
           return
@@ -1690,6 +1717,16 @@ export default defineComponent({
           if (wantFav !== this.onlineFavOnly) {
             this.onlineFavOnly = wantFav
             this.sortValue = base
+            this.loadOnlineList(true)
+            return
+          }
+          // 从「历史」切到别的排序:历史是本地视图,手上没有站点列表 → 必须重新拉一次,
+          // 否则只会在旧的历史记录上重排,看着像「切了排序没反应」。
+          // ⚠ 必须先给 sortValue 赋值再 loadOnlineList:否则 loadOnlineList 顶端的
+          //   「历史视图守卫」会把这次重拉整个吃掉(既不清列表也不打站点)。
+          if (this.sortValue === 'recentRead' && base !== 'recentRead') {
+            this.sortValue = base
+            this.clearOnlineListForReload()
             this.loadOnlineList(true)
             return
           }
@@ -1719,14 +1756,39 @@ export default defineComponent({
     },
     // 切库(或进/出 EH在线):筛选是**按库独立**的 —— 先把当前筛选存回旧库,再取新库那份
     filterLibKey (key, oldKey) {
+      // ★ 迟到触发(两次切库交错、flush 晚于下一次切换)时直接放弃:此刻 this.filterLibKey
+      //   已经是别的来源,拿旧来源算出来的筛选去覆盖快照,会把用户「取消勾选某类别」的偏好
+      //   静默丢掉(QA 观察到的「跨会话换库后该键消失」)。新来源自己那次 watcher 会接着做。
+      if (key !== this.filterLibKey) return
+      // 先恢复新来源自己的排序:本 watcher 声明早于 wnacgActive watcher,同一 flush 内先跑,
+      // 后面那些「本地专用排序 → 站点版块」的逻辑才是基于已恢复的值判断的
+      this.restoreSortState(!oldKey)
+      if (this.bookList && this.bookList.length) this.handleSortChange(this.sortValue, this.bookList)
       const store = (k, v) => { try { localStorage.setItem('emmEhFilter:' + k, JSON.stringify(v)) } catch (e) { /* 忽略 */ } }
+      // 只在内容真的变了才写盘:没改动还写一次,等于把「可能被误裁过的内存版本」落盘
+      const storeIfChanged = (k, v) => {
+        if (!k) return
+        try { if (localStorage.getItem('emmEhFilter:' + k) === JSON.stringify(v)) return } catch (e) { /* 读不了就照写 */ }
+        store(k, v)
+      }
+      // ★ 读快照时只在「来源类型变化(本地↔在线)或启动首帧」裁剪类别键:
+      //   localCategoryValues 来自全局 allTags,本地 A→B 切库时它还是 A 的类别集
+      //   → 拿它裁 B 的快照会把 B 独有的未勾选类别当脏键删掉(偏好永久丢失)。
+      //   本地↔本地切库不裁,脏键交给写路径(筛选面板确定 / applyEhFilterAndRefresh)收口。
+      const isOnlineKey = (k) => k === EH_ONLINE_ID || k === WNACG_ONLINE_ID
+      const mayTrim = !oldKey || isOnlineKey(oldKey) !== isOnlineKey(key)
       const read = (k) => {
         try {
           const raw = localStorage.getItem('emmEhFilter:' + k)
-          return raw ? normalizeEhFilter(JSON.parse(raw)) : null
+          if (!raw) return null
+          const f = normalizeEhFilter(JSON.parse(raw))
+          // 类别信息还没加载出来(启动首帧)时也不裁
+          return (mayTrim && this.sourceCategoryKeys().size) ? this.sanitizeCategoryKeys(f) : f
         } catch (e) { return null }
       }
-      if (oldKey) store(oldKey, this.ehFilter)
+      // 只有「内存里这份筛选确实属于旧来源」时才写回旧快照:
+      // _ehFilterFor 记录 this.ehFilter 是从哪个来源的键读进来的,对不上就不写(宁可少写一次)
+      if (oldKey && this._ehFilterFor === oldKey) storeIfChanged(oldKey, this.ehFilter)
       if (!key) return
       let next = read(key)
       if (!next) {
@@ -1736,8 +1798,10 @@ export default defineComponent({
         store(key, next)
       }
       // ★ 黑名单是全局的,按库快照里那份可能是在别的库改之前写的 → 读出来一律用全局值覆盖,
-      //   否则切库后黑名单会「时有时无」(用户报的「保存不了」)。
-      next = overlayGlobalBlacklist(next)
+      //   否则切库后黑名单会「时有时无」(用户报的「保存不了」)。类别键的裁剪同上:只在来源类型变化时做。
+      next = mayTrim ? this.sanitizeCategoryKeys(overlayGlobalBlacklist(next)) : overlayGlobalBlacklist(next)
+      // 记下「内存里这份筛选现在属于哪个来源」,供下次切库时判断能不能写回
+      this._ehFilterFor = key
       if (JSON.stringify(next) !== JSON.stringify(this.ehFilter)) {
         this.ehFilter = next
         this.$nextTick(() => {
@@ -1814,7 +1878,9 @@ export default defineComponent({
     // 留着会让下拉显示「版块」实际却是另一套过滤 —— 统一回到按发布时间排。
     wnacgActive (val) {
       if (!val) return
-      const localOnly = ['mark', 'collection', 'hidden', 'recentRead',
+      // 注意:recentRead 不在这里 —— 它是 D-07 要在绅士漫画里保留的历史视图记忆,
+      // 放进来会被立刻改写成 postDescend
+      const localOnly = ['mark', 'collection', 'hidden',
         'addAscend', 'addDescend', 'mtimeAscend', 'mtimeDescend',
         'readCountAscend', 'readCountDescend', 'artistAscend', 'artistDescend']
       if (localOnly.includes(this.sortValue)) {
@@ -1972,6 +2038,9 @@ export default defineComponent({
       applyPixelTheme(this.setting)
       applyFavicon(this.setting)
       this.recomputeToolbarWidth()
+      // 设置就绪后才算得出 filterLibKey:先恢复该来源的排序,再取列表 ——
+      // 否则第一次 loadBookList 会按默认值/上一次的来源去拉(历史视图还会白打站点请求)
+      this.restoreSortState(true)
       if (this.setting.loadOnStart) {
         // 扫描内部会先返回现有列表再后台扫,不需要先调一次 loadBookList():
         // 以前先 loadBookList() 再 loadBookList(true),同一份书架被取两遍,启动白等一轮 IPC
@@ -1986,6 +2055,8 @@ export default defineComponent({
     this.sortValue = localStorage.getItem('sortValue')
     this.sortValue = this.sortValue === 'null' ? undefined : this.sortValue === 'undefined' ? undefined : this.sortValue
     this.sortDirection_ = localStorage.getItem('sortDirection') || 'desc'
+    // 旧全局键只当「首次升级」的兜底初值,真正的记忆按来源分槽(C-04)
+    this.restoreSortState(true)
     // 类 macOS 惯性滚动(滚轮停止后继续滑行,力度可设置)
     this.inertiaDetachCardArea = attachInertiaScroll(document.querySelector('.book-card-area'), {
       getParams: () => ({
@@ -2889,6 +2960,12 @@ export default defineComponent({
     async loadBookList (scan) {
       // 在线库:没有本地书可扫,数据改成从站点取,然后照样塞进书架原本的数据流
       if (this.onlineActive) {
+        // 历史视图是本地记录,不拉站点(否则刷新页面/切回来源会白打一次版块请求)
+        if (this.sortValue === 'recentRead') {
+          this.buttonLoadBookListLoading = false
+          this.handleSortChange('recentRead', this.bookList)
+          return
+        }
         if (scan) this.$message.info(this.wnacgActive ? this.$t('m.wnacgScanUnsupported') : this.$t('m.ehOnlineScanUnsupported'))
         // scan(工具栏「重新加载」)= 真的重拉;切库/切界面回来 = 用手上这份(见 loadOnlineList)
         this.loadAllTags()
@@ -3049,6 +3126,59 @@ export default defineComponent({
       if (!pair) return base
       return this.sortDirection === 'asc' ? pair[0] : pair[1]
     },
+    // 排序记忆的键:按来源各存一份(C-04)
+    sortStateKey (key) {
+      return key ? 'emmSortState:' + key : ''
+    },
+    // 存排序:旧全局键继续双写当兜底初值,同时写当前来源的槽。
+    // 槽里存「下拉值域」而不是内部 sortValue —— 绅士漫画的版块名只活在下拉值里,
+    // 存 postDescend 就还原不出是哪个版块了。
+    saveSortState () {
+      const dir = this.sortDirection_
+      try { localStorage.setItem('sortDirection', dir) } catch (e) { /* 忽略 */ }
+      try { localStorage.setItem('sortValue', this.sortValue || '') } catch (e) { /* 忽略 */ }
+      const k = this.sortStateKey(this.filterLibKey)
+      if (!k) return
+      try {
+        localStorage.setItem(k, JSON.stringify({ sortValue: this.sortBaseValue || '', sortDirection: dir }))
+      } catch (e) { /* 忽略 */ }
+    },
+    // 切到某个来源时按它的记忆恢复;没有记忆:首次升级沿用当前值,运行期用来源默认值
+    restoreSortState (isStartup) {
+      const k = this.sortStateKey(this.filterLibKey)
+      let saved = null
+      if (k) {
+        try { saved = JSON.parse(localStorage.getItem(k) || 'null') } catch (e) { saved = null }
+      }
+      const v = String((saved && saved.sortValue) || '')
+      if (v.startsWith('wnacg:')) {
+        const sec = v.slice(6)
+        // 历史是视图不是版块(D-07),其余才是站点版块;脏值回「更新」
+        if (sec === 'history') { this.sortValue = 'recentRead'; return }
+        const known = WNACG_SECTIONS.some(s => s.id === sec || (s.children || []).some(c => c.id === sec)) || wnacgIsRankSection(sec)
+        this.wnacgSection = known ? sec : 'update'
+        this.sortValue = 'postDescend'
+        return
+      }
+      if (v) {
+        this.sortDirection_ = (saved && saved.sortDirection) === 'asc' ? 'asc' : 'desc'
+        if (v === 'recentRead') { this.sortValue = 'recentRead'; return }
+        // 记忆里的值对当前来源不合法(如绅士漫画槽里存了本地排序)→ 回来源默认,不白屏
+        if (this.wnacgActive) { this.wnacgSection = 'update'; this.sortValue = 'postDescend'; return }
+        // 「仅收藏」在 EH 在线是换数据源,不是纯排序:恢复时必须把数据源一起切回来
+        // (显式赋布尔:只置 true 不置 false 会让退出「仅收藏」后仍停在收藏页)
+        this.onlineFavOnly = (v === 'mark' && this.onlineSource === 'eh')
+        this.sortValue = this.combineSortValue(v)
+        return
+      }
+      if (this.wnacgActive) {
+        if (!isStartup) { this.wnacgSection = 'update'; this.sortValue = 'postDescend'; this.sortDirection_ = 'desc' }
+        this.saveSortState()
+        return
+      }
+      if (!isStartup) { this.sortValue = 'addDescend'; this.sortDirection_ = 'desc' }
+      this.saveSortState()
+    },
     // 点击箭头切换排序方向
     toggleSortDirection () {
       const base = this.sortBaseValue
@@ -3086,7 +3216,7 @@ export default defineComponent({
       //   · 点 X 清除     → 分页还用 hidden 口径 → 只剩那几本隐藏书排进页内,
       //     随后 shouldRenderCard 又不认它们 → 界面卡住不切换(用户反馈)。
       this.sortValue = val
-      localStorage.setItem('sortValue', val)
+      this.saveSortState()
       // 「筛选」生效时,所有列表路径都在这里被就地过滤一次(没设筛选时等于原样返回)
       bookList = this.applyEhFilter(bookList)
       const allBooks = this.applyEhFilter(this.bookList)
@@ -3108,21 +3238,16 @@ export default defineComponent({
           // 历史(JHenTai 的做法):记录里存了画廊快照,所以**不在当前库里也能显示**
           // (换了库、文件被删、在线画廊只取过一页 —— 都能在历史里看到并点开)
           const inLibrary = new Map(this.bookList.map(b => [b.id, b]))
-          // 「本地 / EH在线」按当前库自动分开:EH在线 库下选历史 = 只看在线浏览记录,
-          // 本地库下选历史 = 只看本地记录(用户要求,不手动切范围)
-          const isOnlineRecord = (rec) => {
-            const local = inLibrary.get(rec.id)
-            if (local) return !!local.online
-            return !!(rec.snap && rec.snap.online)
-          }
-          const records = fetchRecentReadRecords()
-            .filter(rec => this.onlineActive ? isOnlineRecord(rec) : !isOnlineRecord(rec))
+          // 历史按站点隔离:EH 在线 / 绅士漫画 / 本地各看各的。
+          // 以前只按 online 布尔二分,两个在线站互相串(记录里现在有 site,旧记录由 readRecordSite 推导)
+          const wantSite = this.wnacgActive ? 'wnacg' : (this.onlineActive ? 'eh' : 'local')
+          const records = fetchRecentReadRecords().filter(rec => readRecordSite(rec) === wantSite)
           this.displayBookList = this.applyEhFilter(_.uniqBy(records.map(rec => {
             const local = inLibrary.get(rec.id)
-            if (local) return { ...local, historyTime: rec.read_time }
+            if (local) return { ...local, site: wantSite, historyTime: rec.read_time }
             const snap = rec.snap
             if (!snap) return null
-            return { ...snap, id: rec.id, historyTime: rec.read_time, fromHistory: true }
+            return { ...snap, id: rec.id, site: wantSite, historyTime: rec.read_time, fromHistory: true }
           }).filter(Boolean), 'id'))
           // ⚠️ 这里必须自己 chunkList():上面几个 case 各自都调了,这一个是花括号块,
           //    漏掉就整块显示不出来(历史列表看着「点了没反应」就是这里漏的)
@@ -4644,7 +4769,7 @@ export default defineComponent({
             if (r && r.ok) ok += 1
           } catch (e) { /* 单本失败不影响其余,最后按成功数提示 */ }
         }
-        this.printMessage('success', this.$t('c.movedToTrash') + ' (' + ok + '/' + members.length + ')')
+        this.printMessage('success', this.$t('c.movedToTrash', { name: this.$t('c.collection') + ' ×' + members.length + '（成功 ' + ok + '/' + members.length + '）' }))
       }
       this.collectionList = _.filter(this.collectionList, x => x && x.id !== c.id)
       try {
@@ -4978,11 +5103,41 @@ export default defineComponent({
       this.handleSortChange(this.sortValue, this.bookList)
       if (this.onlineActive) this.loadOnlineList(true)
     },
+    // 类别键只保留「当前来源真实存在」的那几个:本地库用库里真实的 category 原值,
+    // EH在线 用 EH 的 10 类。别的来源留下的类别键读时丢弃(不写回),否则切库后
+    // 会带着一个当前列表里根本不存在的类别「未勾选」状态 —— 表现为列表莫名空了。
+    // 当前来源的合法类别键(空集 = 类别信息还没加载出来)
+    sourceCategoryKeys () {
+      const s = new Set()
+      if (this.onlineActive) {
+        for (const c of EH_FILTER_CATEGORIES) { s.add(c.key.toLowerCase()); s.add(String(c.name).toLowerCase()) }
+      } else {
+        for (const v of (useAppStore().localCategoryValues || [])) s.add(String(v).toLowerCase())
+      }
+      return s
+    },
+    sanitizeCategoryKeys (f) {
+      const allowed = this.sourceCategoryKeys()
+      // ★「未知」不等于「全都不合法」:启动首帧 allTags 还没加载,localCategoryValues 是空的,
+      //   这时裁剪会把用户真实的本地类别勾选状态全删掉(下次写快照还会永久落盘)。
+      if (!allowed.size) return { ...f }
+      const RESERVED = new Set(['keyword', 'language', 'pageAtLeast', 'pageAtMost', 'minimumRating', 'expunged', 'torrents', 'blacklist', 'blacklistEnabled'])
+      const out = { ...f }
+      for (const k of Object.keys(out)) {
+        if (RESERVED.has(k)) continue
+        if (EH_FILTER_CATEGORIES.some(c => c.key === k)) continue
+        if (typeof out[k] !== 'boolean') continue
+        if (!allowed.has(String(k).toLowerCase())) delete out[k]   // 当前来源没有这个类别 → 视为未设置
+      }
+      return out
+    },
     applyEhFilterAndRefresh (filter) {
-      this.ehFilter = normalizeEhFilter(filter)
+      this.ehFilter = this.sanitizeCategoryKeys(normalizeEhFilter(filter))
       saveEhFilter(this.ehFilter)
       // 按库保存:换库回来还是这一套筛选
       try { if (this.filterLibKey) localStorage.setItem('emmEhFilter:' + this.filterLibKey, JSON.stringify(this.ehFilter)) } catch (e) { /* 忽略 */ }
+      // 刚写的就是当前来源的快照 → 记下归属,切库时才允许把这份内存筛选写回该来源
+      this._ehFilterFor = this.filterLibKey || null
       // 关键词走软件原本的搜索栏(本地按本地语法解析,EH在线 就是 EH 的 f_search)。
       // ⚠ 联动必须是**双向**的:以前只有「填了词」才同步搜索栏,于是在筛选里把关键词清空后
       //   主界面搜索框还挂着旧词,列表继续被它过滤 —— 用户看到的就是「重置没生效」。
@@ -6437,6 +6592,11 @@ export default defineComponent({
       this.clearDownloadRecordsLocal()
       this.printMessage('success', this.$t('m.downloadCleared'))
     },
+    // 「上次下载于 {time}」里的时间:下载记录表存的是 createdAt(ms),统一按本地短格式显示
+    historyTimeText (rec) {
+      const t = Number(rec && rec.createdAt)
+      return t > 0 ? new Date(t).toLocaleString() : ''
+    },
     // 下载通道失败的统一处理(主进程 B 线新增了 { hint, action, settingKey }):
     //   · hint   —— 已经翻成中文、说清「该干什么」的一句话,优先显示它
     //   · action —— 'open-setting' 时顺手把用户带到设置里的下载目录(noPath / foreignPath)
@@ -6510,6 +6670,30 @@ export default defineComponent({
         this.openDownloadSetting('downloadPath')
         return
       }
+      // 发起前先查下载记录表(与绅士漫画同口径):主进程也会查(那是权威),
+      // 这里提前查只是为了不让「已开始下载」和「重复」两条提示互相打架。
+      let ignoreHistory = !!(opts && opts.ignoreHistory)
+      if (!ignoreHistory) {
+        try {
+          const pre = await ipcRenderer.invoke('download-history-check', { url: book && book.url })
+          if (pre && pre.hit) {
+            if (this.setting.downloadHistorySkipDup) {
+              this.printMessage('info', this.$t('m.dlHistorySkipTip', { title: this.getDisplayTitle(book) }))
+              return
+            }
+            if (this.setting.downloadHistoryWarnOnDup) {
+              try {
+                await ElMessageBox.confirm(
+                  this.$t('m.dlHistoryDupConfirm', { title: this.getDisplayTitle(book), time: this.historyTimeText(pre && pre.hit) }),
+                  this.$t('m.dlHistoryDupTitle'),
+                  { type: 'warning', confirmButtonText: this.$t('m.dlHistoryStillDownload'), cancelButtonText: this.$t('m.cancel') }
+                )
+              } catch (e) { return }
+              ignoreHistory = true
+            }
+          }
+        } catch (e) { /* 查重失败就当没重复,不阻断下载 */ }
+      }
       try {
         // 下载时把**画廊标签一起带上**(下载记录要显示、移到本地库时写进书库)。
         // 手上没有标签(从阅读器/别的入口进来)就现拉一次详情页解析出来。
@@ -6539,9 +6723,35 @@ export default defineComponent({
           //   直接传给 ipcRenderer.invoke 会 structural-clone 失败 →「An object could not be cloned」
           tags: JSON.parse(JSON.stringify(tags || {})), category, titleJpn, rating,
           // EH 标注的页数:links 收集不全时后端用它兜底 total(否则封面会显示 235/218)
-          pageCount: Number(book && book.pageCount) || Number(book && book.filecount) || 0
+          pageCount: Number(book && book.pageCount) || Number(book && book.filecount) || 0,
+          ignoreHistory
         })
+        const title = this.getDisplayTitle(book)
+        // 后端兜底的两条:记录表命中(前端预查漏了 / 内存任务之外的历史)
+        if (r && r.skippedDuplicate) {
+          this.printMessage('info', this.$t('m.dlHistorySkipTip', { title }))
+          return
+        }
+        if (r && r.duplicateInHistory) {
+          try {
+            await ElMessageBox.confirm(
+              this.$t('m.dlHistoryDupConfirm', { title, time: this.historyTimeText(r.history) }),
+              this.$t('m.dlHistoryDupTitle'),
+              { type: 'warning', confirmButtonText: this.$t('m.dlHistoryStillDownload'), cancelButtonText: this.$t('m.cancel') }
+            )
+          } catch (e) { return }
+          // 只重入一次:重入时带 ignoreHistory,后端不会再拦
+          return this.startGalleryDownload(book, original, { ...opts, ignoreHistory: true })
+        }
         if (!r || !r.ok) { this.handleDownloadError(r); return }
+        // 同一本画廊已经有任务:不新建记录,只刷新那条的进度 + 说清为什么没新建
+        if (r.duplicate) {
+          if (r.task) this.upsertDownloadRecord(r.task)
+          if (r.duplicateReason === 'running') this.printMessage('info', this.$t('m.ehDlDupRunning', { title }))
+          else if (r.duplicateReason === 'done') this.printMessage('info', this.$t('m.ehDlDupDone', { title }))
+          else this.printMessage('success', this.$t('m.ehDlDupResumed', { title }))
+          return
+        }
         this.upsertDownloadRecord(r.task)
         this.printMessage('success', this.$t('m.downloadStarted'))
         // 用户要求:添加下载后**不要**自动弹出任务记录面板,任务在记录里看得到
@@ -6720,7 +6930,7 @@ export default defineComponent({
             } else if (this.setting.downloadHistoryWarnOnDup) {
               try {
                 await ElMessageBox.confirm(
-                  this.$t('m.dlHistoryDupConfirm', { title: this.getDisplayTitle(book) }),
+                  this.$t('m.dlHistoryDupConfirm', { title: this.getDisplayTitle(book), time: this.historyTimeText(pre && pre.hit) }),
                   this.$t('m.dlHistoryDupTitle'),
                   { type: 'warning', confirmButtonText: this.$t('m.dlHistoryStillDownload'), cancelButtonText: this.$t('m.cancel') }
                 )
@@ -7100,14 +7310,17 @@ export default defineComponent({
       }
     },
 
-    // 清空历史(带确认)
+    // 清空历史(带确认):只清当前来源,别的站点的历史不受影响
     async clearHistory () {
+      const site = this.wnacgActive ? 'wnacg' : (this.onlineActive ? 'eh' : 'local')
       try {
-        await ElMessageBox.confirm(this.$t('m.historyClearConfirm'), this.$t('m.historyClear'), { type: 'warning' })
+        await ElMessageBox.confirm(
+          this.$t('m.historyClearConfirmSite', { site: this.boxLabel || this.$t('m.recentReadOnly') }),
+          this.$t('m.historyClear'), { type: 'warning' })
       } catch (e) {
         return
       }
-      clearReadRecords()
+      clearReadRecords(site)
       this.printMessage('success', this.$t('m.historyCleared'))
       this.handleSortChange(this.sortValue, this.bookList)
     },
@@ -7318,6 +7531,8 @@ export default defineComponent({
     // 排行模式开关:下拉换成站点收藏榜的分类,并从「全部分类」重新拉
     // (sortBaseValue 的 setter 会负责清列表、重新加载)
     toggleWnacgRankMode () {
+      // 历史视图在排行模式下没有选中项,且周期切换会去拉站点 → 先退出历史
+      if (this.sortValue === 'recentRead') this.handleSortChange('postDescend', this.bookList)
       this.wnacgRankMode = !this.wnacgRankMode
       try { localStorage.setItem('emmWnacgRankMode', this.wnacgRankMode ? '1' : '0') } catch (e) { /* 忽略 */ }
       this.sortBaseValue = 'wnacg:' + (this.wnacgRankMode ? 'rank-all' : 'update')
@@ -7325,6 +7540,8 @@ export default defineComponent({
     // 排行榜周期:今日/本週/本月/今年
     setWnacgRankPeriod (p) {
       if (!['day', 'week', 'month', 'year'].includes(p) || p === this.wnacgRankPeriod) return
+      // 历史视图下换周期毫无意义:直接忽略,不能因为拼不出 rank 地址去打站点
+      if (this.sortValue === 'recentRead') return
       this.wnacgRankPeriod = p
       try { localStorage.setItem('emmWnacgRankPeriod', p) } catch (e) { /* 忽略 */ }
       this.clearOnlineListForReload()
@@ -7676,6 +7893,15 @@ export default defineComponent({
     //  · EH 列表每页固定 20 条,所以按需拼几页(一次最多补 8 页,避免「每页 500 条」时连打二十几个请求)
     //  · 翻页时再补一批,保证往后翻总有新内容
     async loadOnlineList (reset = false) {
+      // 历史是纯本地视图:任何「重拉列表」的结果都会被 case 'recentRead' 丢弃
+      // → 直接就地重渲染,不打站点(否则关键词/筛选在历史里点了没反应,还会白打请求)
+      if (this.sortValue === 'recentRead') {
+        this.handleSortChange('recentRead', this.bookList)
+        // 只收「骨架/重载中」:onlineLoading 不在这里强置 —— 清掉会让下面「排队等 in-flight」
+        // 失效(在途请求自己会在 finally 里收自己的标记)
+        this.onlineReloading = false
+        return
+      }
       // 紳士漫畫与 EH 共用同一套在线书架,只是取数据的方式不同
       if (this.wnacgActive) return this.loadWnacgList(reset)
       // ⚠ 这里以前是「已经在加载就直接 return」—— 但「重新加载」会先把 onlineReloading 打开,

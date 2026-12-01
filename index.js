@@ -5624,6 +5624,12 @@ ipcMain.handle('eh-torrents', async (event, arg) => {
 const downloadStoreFile = () => path.join(STORE_PATH, 'downloads.json')
 const DOWNLOAD_RECORD_LIMIT = 200
 const downloadTasks = new Map()
+// 画廊判重键:同一本在 e-hentai.org / exhentai.org 两个 host、带不同 token 时 URL 全都不同,
+// 只有 gid 是同一本;original(原图/普通图)也不进键 —— 两者目标目录同名,同时写就是重复下载。
+const ehGalleryGid = (url) => {
+  const m = /\/g\/(\d+)\//.exec(String(url || ''))
+  return m ? m[1] : ''
+}
 // 下载记录的封面:建任务时抓一次存成本地文件(<数据目录>/download-covers/<id>.<ext>),
 // 之后界面直接读本地图 —— 不再走代理,代理挂了也不会变破图。
 const DOWNLOAD_COVER_DIR = path.join(STORE_PATH, 'download-covers')
@@ -5925,7 +5931,37 @@ const restoreDownloads = () => {
     console.log('[download] 已恢复下载记录', downloadTasks.size, '条')
   } catch (e) { /* 没有记录文件 */ }
 }
+// 清理历史遗留的重复 EH 记录:同一本画廊(gid)只留一条,其余删掉(还各自往同一目录写文件)。
+// 保留规则:已完成 > 进度最大 > 最早创建;movedTo 非空(已移入本地库)的不参与,与绅士漫画一致。
+const dedupeEhDownloads = () => {
+  try {
+    const groups = new Map()
+    for (const t of downloadTasks.values()) {
+      if (!t || !t.id || t.movedTo) continue
+      const gid = ehGalleryGid(t.url)
+      // 认不出 gid 的记录不分组(等于永不删),避免把无关记录当成重复
+      if (!gid) continue
+      if (!groups.has(gid)) groups.set(gid, [])
+      groups.get(gid).push(t)
+    }
+    let removed = 0
+    for (const list of groups.values()) {
+      if (list.length <= 1) continue
+      list.sort((a, b) => {
+        const rank = (x) => (x.status === 'done' ? 0 : (x.status === 'downloading' ? 1 : 2))
+        return (rank(a) - rank(b)) || ((Number(b.done) || 0) - (Number(a.done) || 0)) || ((a.createdAt || 0) - (b.createdAt || 0))
+      })
+      for (const t of list.slice(1)) { downloadTasks.delete(t.id); removed += 1 }
+    }
+    if (removed) {
+      persistDownloads()
+      console.log('[download] 已清理重复下载记录', removed, '条')
+    }
+  } catch (e) { /* downloads.json 损坏/不可写时跳过,不阻塞启动 */ }
+}
 restoreDownloads()
+// 必须紧跟 restoreDownloads:早于它调用时内存里还没有旧记录,清理是空操作
+dedupeEhDownloads()
 
 // ---------- 紳士漫畫下载任务 ----------
 // 和 EH 共用「下载记录」右栏:同一条 eh-download-progress 广播 + eh-download-records 拉取,
@@ -6049,6 +6085,15 @@ const findDownloadHistory = (url) => {
   if (!key) return null
   loadDownloadHistory()
   return downloadHistory.find(x => x.key === key) || null
+}
+
+// EH 画廊按 gid 查:normalizeDownloadUrl 保留 host + 完整 path(含 token),
+// 同一本换了 host / 换了 token 的 URL 永远匹配不上,会漏掉「两个 host 判同一本」。
+const findHistoryByGid = (gid) => {
+  const g = String(gid || '')
+  if (!g) return null
+  loadDownloadHistory()
+  return downloadHistory.find(x => ehGalleryGid(x.url) === g) || null
 }
 
 // 清空 / 删除单条
@@ -6935,6 +6980,44 @@ ipcMain.handle('eh-download-gallery', async (event, arg) => {
   if (!url) return { ok: false, error: 'badUrl' }
   // 下载目录不可用:回一个「可操作」的错误(带 hint 与 action),而不是只丢一句 noPath
   if (!saveDir) return downloadRootError(root.error)
+  // ★去重(与绅士漫画 wnacg-download 同一套三态):同一本画廊同一时刻只允许一条任务。
+  //   以前拿到入参就直接 id: nanoid() 建记录 → 连点三次就是三条任务同时往同一目录写同一批文件。
+  const gid = ehGalleryGid(url)
+  if (gid) {
+    const dup = Array.from(downloadTasks.values()).find(t =>
+      t && !t.movedTo && ehGalleryGid(t.url) === gid)
+    if (dup) {
+      // 已经下完:只把这条记录再广播一次(前端按 id 覆盖,不会多一条)
+      if (dup.status === 'done') {
+        emitToRenderer('eh-download-progress', publicDownload(dup))
+        return { ok: true, duplicate: true, duplicateReason: 'done', task: publicDownload(dup) }
+      }
+      // 真的在跑:直接返回,不新建
+      if (dup.running === true && !(dup.state && dup.state.stopped)) {
+        emitToRenderer('eh-download-progress', publicDownload(dup))
+        return { ok: true, duplicate: true, duplicateReason: 'running', task: publicDownload(dup) }
+      }
+      // 暂停 / 失败 / 没在跑:就地续传(运行锁由 runDownloadJob 自己处理,这里不手动设 running)
+      dup.error = ''
+      dup.finishedAt = 0
+      emitToRenderer('eh-download-progress', publicDownload(dup))
+      runDownloadJob(dup)
+      return { ok: true, duplicate: true, duplicateReason: 'paused', task: publicDownload(dup) }
+    }
+  }
+  // ★持久层兜底:内存里没有活着的任务,但下载记录表(download-history.json)可能记过一本。
+  //   两个开关与绅士漫画同义:重复时不下载 / 重复时提示(由前端弹确认)。
+  if (!(arg && arg.ignoreHistory)) {
+    const hitHist = findHistoryByGid(gid)
+    if (hitHist) {
+      if (setting.downloadHistorySkipDup) {
+        return { ok: true, skippedDuplicate: true, history: hitHist }
+      }
+      if (setting.downloadHistoryWarnOnDup) {
+        return { ok: false, duplicateInHistory: true, history: hitHist }
+      }
+    }
+  }
   const rec = {
     id: nanoid(), url, title, cover, original: !!original, saveDir,
     // EH 标注的页数(卡片/详情里带的):links 收集不全时用它兜底总数
@@ -8380,7 +8463,8 @@ ipcMain.handle('download-history-list', async () => {
 })
 // 查重:前端在发起下载前问一次
 ipcMain.handle('download-history-check', async (event, arg) => {
-  const hit = findDownloadHistory(arg && arg.url)
+  const gid = ehGalleryGid(arg && arg.url)
+  const hit = gid ? findHistoryByGid(gid) : findDownloadHistory(arg && arg.url)
   return { ok: true, hit: hit || null }
 })
 // 删除单条 / 清空
@@ -9318,7 +9402,7 @@ ipcMain.handle('delete-local-book', async (event, filepath) => {
     else console.warn('[libraries] 无法定位所属库模型,跳过数据库记录删除:' + String(filepath))
   } catch (e) { /* 忽略 */ }
   result.ok = true
-  sendMessageToWebContents('已移入回收站:' + (info.title || path.basename(filepath)) + '(可在 设置 → 常用 → 回收站 里恢复)')
+  // 成功提示由渲染端播报(可本地化、带对象名);主进程只播报失败,因为渲染端拿不到结构化失败原因
   return result
 })
 
@@ -9988,7 +10072,7 @@ ipcMain.handle('delete-image', async (event, filename, filepath, type) => {
       await movePathToTrash(abs, meta, { inPlace: true })
       result.ok = true
       result.trashed = true
-      sendMessageToWebContents('已把这张图移入回收站:' + rel + '(可在 设置 → 常用 → 回收站 里恢复)')
+      // 成功提示由渲染端播报(可本地化、带对象名);主进程只播报失败,因为渲染端拿不到结构化失败原因
     } catch (e) {
       result.error = String((e && e.message) || e)
       await appendDeleteLog({ deletedAt: Date.now(), deletedAtText: new Date().toLocaleString(), src: abs, ok: false, error: result.error, ...meta })
@@ -10012,7 +10096,8 @@ ipcMain.handle('delete-image', async (event, filename, filepath, type) => {
     }
     result.ok = true
     result.trashed = true
-    sendMessageToWebContents('已删除压缩包里的 ' + rel + ',该压缩包的原样备份在回收站里(可整体还原)')
+    // 成功提示统一由渲染端播报(压缩包内图片走 c.imageDeletedWithBackup);
+    // 主进程再推一条就会和渲染端叠加成两条提示
   } catch (e) {
     result.error = String((e && e.message) || e)
     await appendDeleteLog({ deletedAt: Date.now(), deletedAtText: new Date().toLocaleString(), src: bookPath, ok: false, error: result.error, ...meta })

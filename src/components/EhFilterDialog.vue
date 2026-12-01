@@ -105,7 +105,7 @@
       </div>
 
       <!-- 黑名单标签:命中就整本隐藏(本地库与 EH在线 都生效;EH在线 还会作为 -tag 交给 EH 排) -->
-      <div class="ehf-field">
+      <div class="ehf-field" :class="{ 'is-active': model.blacklistEnabled }">
         <!-- 「启用黑名单」勾选框紧跟在「黑名单标签」文字正右边(同一行内联)。
              不显示文字(用户要求只留方框),用 title / aria-label 保住无障碍标签 -->
         <div class="ehf-label ehf-label-with-hint ehf-label-with-check">
@@ -169,7 +169,8 @@
 <script setup>
 import { ref, reactive, computed, watch, nextTick } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { EH_FILTER_CATEGORIES, EH_FILTER_LANGUAGES, defaultEhFilter, normalizeEhFilter } from '../ehFilter.js'
+import { ElMessage } from 'element-plus'
+import { EH_FILTER_CATEGORIES, EH_FILTER_LANGUAGES, defaultEhFilter, normalizeEhFilter, normTag } from '../ehFilter.js'
 import { galleryCategoryName, tagDisplayName } from '../utils.js'
 import { useAppStore } from '../pinia.js'
 // 统一的「!」说明图标(设置页同款)
@@ -353,13 +354,34 @@ const blacklistTerms = computed(() =>
 const newBlacklistTerm = ref('')
 const blacklistInputRef = ref(null)
 const writeBlacklistTerms = (list) => { model.blacklist = list.join(',') }
+// 显示名只用于展示;写盘与匹配必须是标签原始名,否则与 book.tags 永远对不上。
+// 用户可能把面板上的翻译名又抄一遍输入 → 先试着换算回原始名,换不出来就当他真要拉黑一个新标签。
+const resolveRawTerm = (text) => {
+  const want = normTag(text)
+  if (!want) return ''
+  for (const term of blacklistTerms.value) {
+    if (normTag(displayTerm(term)) === want) return term
+  }
+  const list = Array.isArray(appStore.tagListRaw) ? appStore.tagListRaw : []
+  for (const it of list) {
+    const tag = String((it && it.tag) || '')
+    if (tag && normTag(displayTerm(tag)) === want) return tag
+  }
+  return String(text || '').trim()
+}
 const commitBlacklistTerm = () => {
-  const name = String(newBlacklistTerm.value || '').trim()
+  const input = String(newBlacklistTerm.value || '').trim()
   newBlacklistTerm.value = ''
+  if (!input) return
+  const name = resolveRawTerm(input)
   if (!name) return
   const list = blacklistTerms.value.slice()
-  // 去重(大小写不敏感),但保留用户输入的原始写法
-  if (!list.some(s => s.toLowerCase() === name.toLowerCase())) list.push(name)
+  // 去重口径与 ehFilterMatch 一致(normTag):大小写/下划线/空白不同也算同一条
+  if (list.some(s => normTag(s) === normTag(name))) {
+    ElMessage.info(t('m.blacklistExists'))
+    return
+  }
+  list.push(name)
   writeBlacklistTerms(list)
 }
 // 输入框里敲逗号(中英文都算)= 立即提交这一个标签(和以前在输入框里打逗号的效果一致)
@@ -400,6 +422,18 @@ const displayTerm = (raw) => {
 const focusBlacklistInput = () => {
   try { blacklistInputRef.value && blacklistInputRef.value.focus() } catch (e) { /* 忽略 */ }
 }
+// 非类别字段(与 ehFilter.js 的保留键一致)
+const RESERVED_KEYS = ['keyword', 'language', 'pageAtLeast', 'pageAtMost', 'minimumRating',
+  'expunged', 'torrents', 'blacklist', 'blacklistEnabled']
+// 这个键是不是「当前来源真实存在的类别」:只有它们才允许被保留/写回。
+// 本地库的类别按库里真实出现的值,在线按 EH 的 10 类(见 categories)。
+// ★「来源类别未知」时一律放行:本地库的类别要等标签加载完才算得出来,
+//   启动首帧 localCategoryValues 是空的、categories 回退成 EH 10 类,
+//   此时若按「不在 10 类里 = 脏键」删除,会把用户真实的本地类别勾选状态整批丢掉。
+const catSourceKnown = computed(() => !!props.online || (appStore.localCategoryValues || []).length > 0)
+const isCatKeyOfSource = (k) => !catSourceKnown.value ||
+  categories.value.some(c => String(c.key).toLowerCase() === String(k).toLowerCase())
+
 const syncFromProps = () => {
   ratingStars.value = (Number(model.minimumRating) || 0) > 1 ? Number(model.minimumRating) : 0
   // 用 normalize 而不是 {...default, ...props.filter}:外面传进来的可能是老数据
@@ -407,8 +441,20 @@ const syncFromProps = () => {
   const src = normalizeEhFilter(props.filter)
   // ★ 先把动态类别补进 model,再用 src 覆盖 —— 否则动态类别的勾选状态会被丢掉
   ensureDynamicCats()
+  // ★ 快照里带着的类别键也要并进 model:model 是应用启动时建的,那时库里的类别还没加载完,
+  //   动态类别键根本不在 model 里 —— 只遍历 model 会把它们从提交结果里悄悄丢掉
+  //   (用户「取消勾选某类别」的偏好就再也写不回快照)。来源明确没有这个类别时仍不并。
+  for (const k of Object.keys(src)) {
+    if (RESERVED_KEYS.includes(k)) continue
+    if (typeof src[k] !== 'boolean') continue
+    if (!isCatKeyOfSource(k)) continue
+    if (!Object.prototype.hasOwnProperty.call(model, k)) model[k] = true
+  }
   for (const k of Object.keys(model)) {
-    model[k] = (k in src) ? src[k] : (dynamicCatKeys.value.includes(k) ? true : model[k])
+    // ★ 当前来源没有这个类别(上一个库/上次会话残留的 {'同人志': false})→ 直接丢掉:
+    //   留着会被 apply 提交进新库快照,下次读回来就误杀没有该分类的书
+    if (!RESERVED_KEYS.includes(k) && !isCatKeyOfSource(k)) { delete model[k]; continue }
+    model[k] = (k in src) ? src[k] : true
   }
 }
 syncFromProps()
@@ -451,7 +497,12 @@ const resetAll = () => {
 const apply = () => {
   // 输入框里敲了词还没回车/没失焦就点「确定」时,那一项会丢(@blur 与按钮 click 的先后不保证)
   commitBlacklistTerm()
-  emit('apply', { ...model })
+  // 只提交「非类别字段 + 当前来源真实存在的类别键」:残留键不许写进快照(C-05/U-03③)
+  const out = {}
+  for (const k of Object.keys(model)) {
+    if (RESERVED_KEYS.includes(k) || isCatKeyOfSource(k)) out[k] = model[k]
+  }
+  emit('apply', out)
   visible_.value = false
 }
 </script>
@@ -500,6 +551,12 @@ const apply = () => {
     gap: 0
   .ehf-select
     width: 100%
+  // 勾了「启用黑名单」才高亮:几行字里那个小方框太容易被忽略,用户会以为黑名单没生效
+  &.is-active
+    .ehf-label-text
+      color: var(--el-color-primary)
+    .ehf-tagbox
+      border-color: var(--el-color-primary-light-5)
 .ehf-pages
   display: flex
   align-items: center

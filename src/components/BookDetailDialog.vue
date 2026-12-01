@@ -1993,7 +1993,7 @@ const deleteBook = async (book) => {
   }
   if (res && res.ok) {
     // 现在是「移入回收站」,不是永久删除 —— 明确告诉用户去哪找回来
-    ElMessage.success(t('c.movedToTrash'))
+    ElMessage.success(t('c.movedToTrash', { name: book.title || String(book.filepath || '').split(/[\\/]/).pop() }))
   } else if (res && res.error) {
     ElMessage.error(res.error)
   }

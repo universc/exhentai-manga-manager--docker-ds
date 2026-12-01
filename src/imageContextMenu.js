@@ -277,7 +277,9 @@ const buildImageContextMenuItems = async ({ image, book, t, deps = {} }) => {
         if (ok) {
           onDeleted(image)
           const isArchive = bookType === 'zip' || bookType === 'archive'
-          printMessage('success', t(isArchive ? 'c.imageDeletedWithBackup' : 'c.imageTrashed'))
+          // 提示带对象名:用户才知道删掉的是哪张图(成功提示只由渲染端播报)
+          const name = image.relativePath || String(image.filepath || '').split(/[\\/]/).pop()
+          printMessage('success', t(isArchive ? 'c.imageDeletedWithBackup' : 'c.imageTrashed', { name }))
         } else {
           printMessage('error', t('c.deleteImageError') + ((r && r.error) ? ':' + r.error : ''))
         }

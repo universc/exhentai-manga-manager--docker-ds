@@ -85,8 +85,14 @@ const insertLocalReadRecord = (bookId, book) => {
   const recordMap = new Map(recentRead.map(record => [record.id, record]))
   recordMap.delete(bookId)
   const b = book || {}
+  // EH 在线书对象没有 site 字段,只能靠 online 或 'eh:' 前缀推;绅士漫画两样都有。
+  // 光有 online 布尔值不够:EH 与绅士漫画都是 online,读取端会互相串。
+  const site = b.site === 'wnacg' ? 'wnacg'
+    : (String(bookId).startsWith('wnacg') ? 'wnacg'
+    : ((b.online || String(bookId).startsWith('eh:')) ? 'eh' : 'local'))
   recordMap.set(bookId, {
     id: bookId,
+    site,
     read_time: Math.floor(Date.now() / 1000),
     snap: {
       title: b.title || '',
@@ -100,6 +106,7 @@ const insertLocalReadRecord = (bookId, book) => {
       tags: b.tags || {},
       url: b.url || '',
       online: !!b.online,
+      site,
       type: b.type || '',
       filepath: b.filepath || ''
     }
@@ -109,6 +116,15 @@ const insertLocalReadRecord = (bookId, book) => {
     recentRead = recentRead.slice(-maxRecentRead) // Keep last 100
   }
   localStorage.setItem('recentRead', JSON.stringify(recentRead))
+}
+
+// 记录属于哪个站点(C-02)。1.19.6 及以前的旧记录没有 site 字段,
+// 读时按 id 前缀兜底推导即可 —— 历史是用户的阅读轨迹,不做批量重写。
+const readRecordSite = (rec) => {
+  if (!rec) return 'local'
+  const id = String(rec.id || '')
+  return rec.site || (rec.snap && rec.snap.site) ||
+    (id.startsWith('eh:') ? 'eh' : (id.startsWith('wnacg') ? 'wnacg' : 'local'))
 }
 
 // 历史记录(新的在前),带快照与阅读时间
@@ -128,8 +144,19 @@ const removeReadRecord = (id) => {
   localStorage.setItem('recentRead', JSON.stringify(next))
   return next.length
 }
-const clearReadRecords = () => {
-  localStorage.setItem('recentRead', JSON.stringify([]))
+// 不传 site = 清空全部(保持老调用点的语义);传 'local'|'eh'|'wnacg' = 只清该站点
+// recentRead 被人为改坏时不能让「清空历史」直接抛异常:解析失败就整份写空
+const clearReadRecords = (site) => {
+  if (!site) {
+    localStorage.setItem('recentRead', JSON.stringify([]))
+    return
+  }
+  let list = []
+  try {
+    const raw = JSON.parse(localStorage.getItem('recentRead') || '[]')
+    list = Array.isArray(raw) ? raw : []
+  } catch (e) { list = [] }
+  localStorage.setItem('recentRead', JSON.stringify(list.filter(r => readRecordSite(r) !== site)))
 }
 
 const fetchRecentReads = () => {
@@ -1335,6 +1362,7 @@ export {
   getWidth,
   acceleratorInfo,
   insertLocalReadRecord,
+  readRecordSite,
   fetchRecentReads,
   fetchRecentReadRecords,
   removeReadRecord,

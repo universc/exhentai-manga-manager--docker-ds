@@ -223,6 +223,8 @@ export const wnacgNormalizeQuery = (query) => {
 }
 
 export const wnacgSectionUrl = (setting, sectionId, query = '', rankPeriod = 'week') => {
+  // 「历史」是本地数据视图,没有对应的站点地址:防脏值拼出 albums-index-cate-undefined
+  if (String(sectionId || '') === 'history') return ''
   const host = wnacgHost(setting)
   const base = 'https://' + host
   const kw = wnacgNormalizeQuery(query)
