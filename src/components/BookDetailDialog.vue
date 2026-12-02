@@ -482,7 +482,7 @@
                 <span
                   v-if="it.sprite && spriteStatusOf(it.sprite) === 'failed'"
                   class="preview-sprite-retry"
-                  :title="$t('m.loadMoreFailedRetry')"
+                  :title="$t('m.loadMoreFailedRetry') + (spriteErrorOf(it.sprite) ? ' · ' + spriteErrorOf(it.sprite) : '')"
                   @click.stop="retrySprite(it.sprite)"
                 >&#8635;</span>
                 <!-- GIF 超过 5 张时:默认显示静态首帧(thumb),鼠标移上去才换成动图(见 displaySrc)。
@@ -580,7 +580,7 @@ import { useAppStore } from '../pinia.js'
 import { isContextMenuItemEnabled, sortContextMenuItems, ensureBookCover, retryBookCover, bookImgSrc, catDisplayName, getDisplayTagName, resolveCatKey, tagDisplayName, tagColorOf, tagCatRank, galleryCategoryName, categoryDisplayName, compareCollectionBooks } from '../utils.js'
 import  { insertLocalReadRecord, toAssetUrl } from '../utils.js'
 import { parseGalleryDetail, mergeDetailIntoBook, mergeThumbLists, ehImageSrc, fetchGalleryThumbsPage } from '../ehOnline.js'
-import { prepareSprite, paintSprite, spriteStatusOf, retrySprite, spritePending, spriteSettledTick, resetSpriteQueue } from '../ehSprite.js'
+import { prepareSprite, paintSprite, spriteStatusOf, spriteErrorOf, retrySprite, spritePending, spriteSettledTick, resetSpriteQueue } from '../ehSprite.js'
 import { isWnacgUrl, parseWnacgDetail, mergeWnacgDetail, collectWnacgThumbs, wnacgHtmlLooksBroken, wnacgIsDeletedPage, parseWnacgFavDialog, wnacgAidOf, parseWnacgComments, parseWnacgChapterCover, wnacgImageSrc } from '../wnacgOnline.js'
 import { addTagToBlacklist, setBlacklistEnabled, EH_FILTER_CATEGORIES } from '../ehFilter.js'
 

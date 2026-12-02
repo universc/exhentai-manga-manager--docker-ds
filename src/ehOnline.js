@@ -143,6 +143,10 @@ const parseRow = (row, host) => {
     url,
     title: glink ? (glink.textContent || '').trim() : '',
     category: cnEl ? (cnEl.textContent || '').trim() : '',
+    // 原始英文分类(Misc / Doujinshi / Manga …)。
+    // 列表页的分类节点会按界面语言翻成中文(「杂项」),而 EH 的 f_cats 与筛选里的
+    // 分类键都是英文名 —— 留着原文,黑名单里写英文分类名才能命中。
+    categoryEn: cnEl ? ((cnEl.getAttribute('title') || '').trim() || (cnEl.textContent || '').trim()) : '',
     cover: img ? (img.getAttribute('data-src') || img.getAttribute('src') || '') : '',
     pageCount: parsePageCount(row),
     rating: parseRating(row),
@@ -368,6 +372,7 @@ export const galleryToBook = (g) => {
     title_jpn: '',
     title_cn: '',
     category: g.category || '',
+    categoryEn: g.categoryEn || '',
     coverPath: ehImageSrc(g.cover || ''),
     pageCount: pages,
     filecount: pages,
@@ -429,6 +434,8 @@ export const mergeDetailIntoBook = (book, detail) => {
     ...book,
     title_jpn: detail.titleJpn || book.title_jpn || '',
     category: detail.category || book.category,
+    // 详情页 #gdc .cs 给的是分类原文(英文);列表页那份可能是界面上翻译过的中文
+    categoryEn: detail.category || book.categoryEn || '',
     coverPath: ehImageSrc(detail.cover || '') || book.coverPath,
     pageCount: pages,
     filecount: pages,

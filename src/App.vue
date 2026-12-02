@@ -7432,7 +7432,9 @@ export default defineComponent({
     // 在线库:把已取到的条目映射成「书」塞进书架原本的数据流(按来源选解析器)
     applyOnlineList () {
       const mapper = this.wnacgActive ? wnacgToBook : galleryToBook
-      const list = this.prepareBookList(this.onlineItems.map(mapper).filter(Boolean))
+      const fresh = this.onlineItems.map(mapper).filter(Boolean)
+      // ★ 重建前先把详情补过的东西接回去 —— 否则「加入黑名单」永远不生效(见函数注释)
+      const list = this.prepareBookList(this.carryOnlineEnhancements(fresh))
       // ★合集必须也套进来(用户要求:绅士漫画的合集要和本地一样)。
       //   以前这里只赋值、不聚合 —— 在线视图里**永远看不到合集卡**,
       //   而本地书架走的是 loadBookList → applyCollectionAggregates 那条路。
@@ -7441,6 +7443,67 @@ export default defineComponent({
       this.bookList = list
       this.syncShelfAfterCollectionAggregate(list)
       this.saveOnlineCache()
+    },
+    // ★ 在线列表重建时,把「详情页补进来的东西」接回去。
+    //
+    // 背景(用户反馈:「EH在线里把标签加入黑名单,漫画还在;重新勾选黑名单只闪一下,还是不消失」):
+    //   EH 列表页每行只带很少的标签(.gt / .gtl / .gtw 那几枚),**页数/语言/角色/女性向**这些
+    //   绝大多数标签只有打开详情页才拿得到。详情页的结果被合并后是往**书对象**上写的
+    //   (mergeDetailIntoBook 把 book.tags 换成详情页的全量标签)。
+    //   而 applyOnlineList 每次都从 onlineItems **重新映射成全新的书对象** ——
+    //   onlineItems 里还是列表页那一点标签,于是:
+    //     ① 用户右键加黑名单 → refreshAfterFilterChange → loadOnlineList(true)
+    //        → applyOnlineList 重建 → 标签又变回「只有列表页那几个」→ 命中不了黑名单;
+    //     ② 用户重新勾「启用黑名单」→ 只闪一下 = 重建后立刻又恢复原样。
+    //   本地库没这问题(标签在数据库里),所以只有 EH 在线会出现。
+    //
+    // 现在:重建前按 id 把上一轮书对象上的「详情结论」接回来,过滤正则看到的就是全量标签。
+    carryOnlineEnhancements (fresh) {
+      const prev = Array.isArray(this.bookList) ? this.bookList : []
+      if (!prev.length || !Array.isArray(fresh)) return fresh
+      const byId = new Map()
+      for (const b of prev) {
+        if (b && b.id) byId.set(String(b.id), b)
+      }
+      if (!byId.size) return fresh
+      for (const b of fresh) {
+        if (!b || !b.id) continue
+        const old = byId.get(String(b.id))
+        if (!old) continue
+        // 标签:详情页拿到的更全,列表页的反而更少 → 以「更全的那份」为准
+        const oldCount = this.countTagValues(old.tags)
+        const newCount = this.countTagValues(b.tags)
+        if (oldCount > newCount) b.tags = old.tags
+        // 页数 / 评分:详情页更准
+        if (Number(old.pageCount) > Number(b.pageCount || 0)) b.pageCount = old.pageCount
+        if (Number(old.rating) > Number(b.rating || 0)) b.rating = old.rating
+        // 分类:列表页可能有中文名,详情页是原始分类 —— 有就用列表页的(它在列表里更准)
+        if (!b.category && old.category) b.category = old.category
+        // 缩略图缓存 / 游标 / 归档页:挂回新对象,侧栏与弹窗就不用重拉一遍
+        if (Array.isArray(old.thumbnails) && old.thumbnails.length) {
+          b.thumbnails = old.thumbnails
+          b.thumbsOwnerId = old.thumbsOwnerId || b.id
+          b.thumbPageCursor = old.thumbPageCursor
+          b.thumbsNextUrl = old.thumbsNextUrl
+        }
+        if (old.archivePageUrl) b.archivePageUrl = old.archivePageUrl
+        // 收藏状态与种子数也是详情/后台查过的
+        if (old.favcat !== undefined && old.favcat !== null && (b.favcat === null || b.favcat === undefined)) b.favcat = old.favcat
+        if (old.torrentCount !== undefined) b.torrentCount = old.torrentCount
+        // ★ 详情里带的原始英文分类(在线书的 category 是中文名,黑名单里的英文分类名要比它)
+        if (old.categoryEn) b.categoryEn = old.categoryEn
+      }
+      return fresh
+    },
+    // 标签对象里一共挂了多少条标签(只数数组,脏数据当 0)
+    countTagValues (tags) {
+      if (!tags || typeof tags !== 'object') return 0
+      let n = 0
+      for (const k of Object.keys(tags)) {
+        const arr = tags[k]
+        if (Array.isArray(arr)) n += arr.length
+      }
+      return n
     },
     // ---------- 在线库 列表缓存 ----------
     // 用户要求:切界面 / 切库回来不要重新加载,只有「关掉软件或网页」才失效。

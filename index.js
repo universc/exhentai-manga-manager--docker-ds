@@ -4911,6 +4911,141 @@ ipcMain.handle('post-ex-form', async (event, arg) => {
 })
 
 ipcMain.handle('eh-webpage-last-error', async () => ({ ok: !!lastEhWebpageError, ...(lastEhWebpageError || {}) }))
+
+// ============================================================================
+// eh-image-probe:如实回答「这张图现在到底能不能取到,不能的话是为什么」
+//
+// 为什么需要它(用户反馈:「预览图经常加载失败,但点一下重新加载又瞬间出图」):
+//   · 渲染进程里只有 Image() 的 onerror,拿到的是一个没有任何信息的 Event,
+//     根本分不清「403 / 509 限流 / 代理断流 / 慢节点还没传完」;
+//   · 于是前端只能靠计时器猜:以前 ehSprite.js 里有个 10 秒看门狗,
+//     实测 H@H 直连传完一张 210KB 的雪碧图要 30 秒 → 被看门狗中途掐断、清格子标失败,
+//     用户点 ↻ 时磁盘缓存已经写好 → 「瞬间出图」。这就是那条用户反馈的根因。
+//
+// 现在:失败与否**只看真实结果**。本通道走的是和 emm-eh:// 完全一样的取图链路
+// (内存缓存 → 磁盘缓存 → 限流熔断 → 并发槽 → 换 H@H 节点 → 魔数嗅探),
+// 只把「结论」告诉前端:能不能出图、HTTP 状态码多少、失败原因是什么。
+// 没有任何超时判死:慢就等着,等到的结果就是真结果。
+// ============================================================================
+ipcMain.handle('eh-image-probe', async (event, payload) => {
+  const raw = String((payload && payload.url) || '').trim()
+  const pageRef = String((payload && payload.referer) || '') || 'https://e-hentai.org/'
+  if (!raw) return { ok: false, status: 0, error: 'empty-url' }
+  if (!/^https?:\/\//i.test(raw)) return { ok: false, status: 0, error: 'not-http' }
+  if (!EH_IMG_HOST_RE.test(raw) && !WNACG_IMG_HOST_RE.test(raw)) {
+    return { ok: false, status: 0, error: 'host-not-allowed' }
+  }
+  // 缓存命中就是「一定能出图」,直接答,不打上游
+  const cachedMem = ehImgCacheGet(raw)
+  if (cachedMem) return { ok: true, status: 200, cache: 'mem' }
+  try {
+    const diskHit = await ehImgDiskGet(raw)
+    if (diskHit) {
+      ehImgCachePut(raw, diskHit.buffer, diskHit.type)
+      return { ok: true, status: 200, cache: 'disk' }
+    }
+  } catch (e) { /* 读盘失败就继续探网络,不算失败 */ }
+
+  // 熔断冷却中:这是「现在不行」而不是「这张图坏了」,标 transient 让前端稍后重试
+  const cooldownMs = ehRate.cooldownLeftMs()
+  if (cooldownMs > 0) {
+    return { ok: false, status: 503, error: 'rate-limited', cooldownMs, transient: true }
+  }
+  try {
+    await ehImgAcquire()
+  } catch (e) {
+    return { ok: false, status: 503, error: String((e && e.code) || 'busy'), transient: true }
+  }
+  let released = false
+  const release = () => { if (!released) { released = true; try { ehImgRelease() } catch (e) { /* 忽略 */ } } }
+  const isHathNode = ehLogin.isEhImageHost(raw)
+  let lastStatus = 0
+  let lastError = ''
+  try {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      let target = raw
+      if (attempt >= 1 && isHathNode) {
+        try {
+          const fresh = await ehLogin.resolvePageImageInfo(pageRef, {
+            proxy: setting.proxy, cookie: ehCookieHeader(), reloadKey: '', totalTimeout: 30000
+          })
+          if (fresh && fresh.url && fresh.url !== raw) target = fresh.url
+        } catch (e) { /* 换不到节点就继续用原地址 */ }
+      }
+      let r = null
+      try {
+        await ehRate.takeToken()
+        r = await ehLogin.request(target, {
+          proxy: setting.proxy, raw: true, stream: true,
+          referer: pageRef, timeout: 15000, totalTimeout: 75000, retries: 1
+        })
+      } catch (e) {
+        lastStatus = Number((e && (e.status || e.statusCode)) || 0)
+        lastError = String((e && (e.code || e.message)) || e || 'request-failed')
+        // 网络层全挂 / 没有状态码:到此为止,如实上报
+        if (!lastStatus) break
+        if (isHathNode && attempt === 0 && (lastStatus === 403 || lastStatus === 429 || lastStatus === 509)) continue
+        break
+      }
+      const st = Number((r && r.status) || 0)
+      if (st !== 200) {
+        try { if (r && r.stream && r.stream.resume) r.stream.resume() } catch (e) { /* 忽略 */ }
+        lastStatus = st
+        lastError = 'upstream ' + (st || 'error')
+        if (isHathNode && attempt === 0 && (st === 403 || st === 429 || st === 509)) continue
+        break
+      }
+      try {
+        const sniffed = await sniffUpstreamHead(r.stream)
+        let stream = sniffed.rest || r.stream
+        if (!isImageMagic(sniffed.head)) {
+          try { stream.resume() } catch (e) { /* 忽略 */ }
+          if (isBanPage(sniffed.head)) {
+            ehRate.noteBan()
+            return { ok: false, status: 503, error: 'banned', cooldownMs: ehRate.cooldownLeftMs(), transient: true }
+          }
+          lastStatus = 200
+          lastError = 'not-image'
+          if (isHathNode && attempt === 0) continue
+          break
+        }
+        // ★ 真图:整包收下来并写进和 emm-eh:// 同一份缓存。
+        //   为什么不在只读到魔数时就返回 ok —— 那样背景图还会再下载一整遍,
+        //   一张雪碧图就是两次上游请求(还有被限流的风险)。
+        //   收进来之后,接下来的 background-image 直接命中内存缓存,零额外流量。
+        const ctype = String((r.headers && r.headers['content-type']) || 'image/jpeg')
+        const buf = await new Promise((resolve, reject) => {
+          const parts = []
+          let size = 0
+          const done = (err) => {
+            try { if (stream.destroy) stream.destroy() } catch (e) { /* 忽略 */ }
+            if (err) reject(err); else resolve(Buffer.concat(parts))
+          }
+          stream.on('data', (c) => {
+            size += c.length
+            if (size > EH_IMG_DISK_MAX_BYTES) { done(new Error('too-large')); return }
+            parts.push(c)
+          })
+          stream.on('end', () => done(null))
+          stream.on('error', (e) => done(e))
+        })
+        try { ehImgCachePut(raw, buf, ctype) } catch (e) { /* 忽略 */ }
+        try { await ehImgDiskPut(raw, buf) } catch (e) { /* 忽略 */ }
+        ehRate.noteOk()
+        return { ok: true, status: 200, cache: 'network' }
+      } catch (e) {
+        lastStatus = 0
+        lastError = String((e && (e.code || e.message)) || 'sniff-failed')
+        break
+      }
+    }
+    return { ok: false, status: lastStatus, error: lastError || 'probe-failed' }
+  } catch (e) {
+    return { ok: false, status: 0, error: String((e && (e.code || e.message)) || e) }
+  } finally {
+    release()
+  }
+})
 // 元数据库初始化失败原因(数据目录不可达)。前端设置界面据此提示用户换目录。
 ipcMain.handle('metadata-init-error', async () => ({
   ok: !metadataInitError,

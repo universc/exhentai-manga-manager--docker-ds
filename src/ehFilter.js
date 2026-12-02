@@ -269,11 +269,21 @@ export const ehFilterMatch = (f, book) => {
       if (!Array.isArray(arr)) continue
       if (arr.some(t => hit(k, t))) return false
     }
-    // 只有「词条本身就是 EH 的英文分类名」才允许比 book.category:
+    // 只有「词条本身就是 EH 的英文分类名」才允许比分类:
     // 在线书的 category 是中文名(如「同人志」),英文词条不该命中它;
     // 而本地库里确实存在只有 category 没有 tags 的书,完全删掉会漏。
-    const cat = normTag(book.category)
-    if (cat && EH_FILTER_CATEGORIES.some(c => normTag(c.name) === cat) && bare.has(cat)) return false
+    // ★ 但「有 category 又没有 tags」的在线书(没打开过详情)也得能被分类黑名单命中,
+    //   所以英文原文(categoryEn,列表页的原始分类)与中文名**都**拿来比,
+    //   而 bare 里装的本来就是 normTag 后的小写英文,中文名自然比不上、不会误伤。
+    for (const catRaw of [book.categoryEn, book.category]) {
+      const cat = normTag(catRaw)
+      if (!cat) continue
+      // ① 词条就是 EH 英文分类名(Misc / Doujinshi …)
+      if (EH_FILTER_CATEGORIES.some(c => normTag(c.name) === cat) && bare.has(cat)) return false
+      // ② 词条就是本书的分类名本身(在线书列表页给的中文名「同人志」、本地库的自定义类别)
+      //    —— 拉黑一个分类名 = 该分类整类隐藏,与「拉黑一个标签」同一个直觉。
+      if (bare.has(cat)) return false
+    }
   }
   return true
 }
