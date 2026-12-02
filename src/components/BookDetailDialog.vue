@@ -580,7 +580,7 @@ import { useAppStore } from '../pinia.js'
 import { isContextMenuItemEnabled, sortContextMenuItems, ensureBookCover, retryBookCover, bookImgSrc, catDisplayName, getDisplayTagName, resolveCatKey, tagDisplayName, tagColorOf, tagCatRank, galleryCategoryName, categoryDisplayName, compareCollectionBooks } from '../utils.js'
 import  { insertLocalReadRecord, toAssetUrl } from '../utils.js'
 import { parseGalleryDetail, mergeDetailIntoBook, mergeThumbLists, ehImageSrc, fetchGalleryThumbsPage } from '../ehOnline.js'
-import { prepareSprite, paintSprite, spriteStatusOf, retrySprite, spritePending, spriteSettledTick } from '../ehSprite.js'
+import { prepareSprite, paintSprite, spriteStatusOf, retrySprite, spritePending, spriteSettledTick, resetSpriteQueue } from '../ehSprite.js'
 import { isWnacgUrl, parseWnacgDetail, mergeWnacgDetail, collectWnacgThumbs, wnacgHtmlLooksBroken, wnacgIsDeletedPage, parseWnacgFavDialog, wnacgAidOf, parseWnacgComments, parseWnacgChapterCover, wnacgImageSrc } from '../wnacgOnline.js'
 import { addTagToBlacklist, setBlacklistEnabled, EH_FILTER_CATEGORIES } from '../ehFilter.js'
 
@@ -1627,6 +1627,8 @@ watch(dialogVisibleBookDetail, (v) => {
 const primePreview = (id) => {
   previewToken++
   cancelPreviewGroups()
+  // 旧书还没开始加载的雪碧图不再占队列(正在飞的那张不打断),新书首图才能最先出
+  resetSpriteQueue()
   previewItems.value = []
   previewRawTotal.value = 0
   previewAutoLimit.value = PREVIEW_AUTO_PAGES

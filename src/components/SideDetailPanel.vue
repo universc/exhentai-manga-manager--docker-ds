@@ -421,7 +421,7 @@ import { MdAttach, MdSearch } from '@vicons/ionicons4'
 import { storeToRefs } from 'pinia'
 import { useAppStore } from '../pinia.js'
 import { parseGalleryDetail, mergeDetailIntoBook, mergeThumbLists, ehImageSrc, fetchGalleryThumbsPage } from '../ehOnline.js'
-import { prepareSprite, paintSprite, spriteStatusOf, retrySprite, spritePending } from '../ehSprite.js'
+import { prepareSprite, paintSprite, spriteStatusOf, retrySprite, spritePending, resetSpriteQueue } from '../ehSprite.js'
 import { isWnacgUrl, parseWnacgDetail, mergeWnacgDetail, collectWnacgThumbs, wnacgHtmlLooksBroken, wnacgIsDeletedPage, parseWnacgFavDialog, wnacgAidOf, parseWnacgComments, parseWnacgChapterCover, wnacgImageSrc } from '../wnacgOnline.js'
 import SeriesDownloadPicker from './SeriesDownloadPicker.vue'
 import { catDisplayName, toAssetUrl, bookImgSrc, tagDisplayName, tagColorOf, tagCatRank, galleryCategoryName, categoryDisplayName, sortContextMenuItems, isContextMenuItemEnabled, resolveCatKey } from '../utils.js'
@@ -1773,6 +1773,8 @@ const abortInFlight = () => {
 
 const resetPreviewState = () => {
   abortInFlight()
+  // 旧书还没开始加载的雪碧图不再占队列(正在飞的那张不打断),新书首图才能最先出
+  resetSpriteQueue()
   previewItems.value = []
   previewError.value = ''
   previewTotal.value = 0

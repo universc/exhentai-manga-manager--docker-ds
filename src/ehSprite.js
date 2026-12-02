@@ -43,23 +43,63 @@ export const spriteKeyOf = (raw, referer) => {
   return ehImageSrc(raw, '', referer) || ''
 }
 
+// ★ 串行队列:同一时刻全局只放 1 张雪碧图在飞(详细界面与侧边详情共用这一条队列)。
+//   以前每页一登记就立刻发请求,快速滚动时第 2/3/4 页同时抢同一条代理,带宽被摊薄
+//   → 谁都慢、首图反而最后到。串行后首图先出,后面的按登记顺序补。
+const queue = []
+let inFlight = null
+let watchdog = null
+// 单张超时:一张卡死的图不能堵住后面所有页
+const SPRITE_TIMEOUT_MS = 10000
+
+// 一张图「有结果」(成功 / 最终失败 / 超时)都从这里收尾:清看门狗、放行下一张
+const settle = (st) => {
+  if (watchdog) { clearTimeout(watchdog); watchdog = null }
+  if (inFlight === st) inFlight = null
+  spriteSettledTick.value += 1
+  pump()
+}
+
+const pump = () => {
+  if (inFlight) return
+  while (queue.length) {
+    const st = queue.shift()
+    // 排队期间被切书(idle)或已被重试,跳过
+    if (st.status !== 'loading') continue
+    inFlight = st
+    watchdog = setTimeout(() => {
+      if (st.img) { st.img.onload = null; st.img.onerror = null; st.img.src = ''; st.img = null }
+      st.status = 'failed'
+      settle(st)
+    }, SPRITE_TIMEOUT_MS)
+    startProbe(st)
+    return
+  }
+}
+
+const enqueue = (st, front) => {
+  if (front) queue.unshift(st)
+  else queue.push(st)
+  pump()
+}
+
 const startProbe = (st) => {
   const url = st.trySrc
-  if (!url) { st.status = 'failed'; spriteSettledTick.value += 1; return }
+  if (!url) { st.status = 'failed'; settle(st); return }
   let img
-  try { img = new Image() } catch (e) { st.status = 'failed'; spriteSettledTick.value += 1; return }
+  try { img = new Image() } catch (e) { st.status = 'failed'; settle(st); return }
   img.decoding = 'async'
   st.img = img
   img.onload = () => {
     st.status = 'ok'
     st.src = url
     st.img = null
-    spriteSettledTick.value += 1
+    settle(st)
   }
   img.onerror = () => {
     st.img = null
     // 直连(http/https)失败:换成应用内代理再试一次。
-    // 代理地址本身失败就是真失败(不再递归)。
+    // 代理地址本身失败就是真失败(不再递归)。这一步仍算同一张在飞,看门狗不重置。
     if (!st.tries && isHttp(url)) {
       const host = hostOf(url)
       if (host) directBrokenHosts.add(host)
@@ -72,17 +112,28 @@ const startProbe = (st) => {
       }
     }
     st.status = 'failed'
-    spriteSettledTick.value += 1
+    settle(st)
   }
   img.src = url
 }
 
-// 登记一张雪碧图并开始预载(幂等:同一个地址只预载一次)。返回它的 key。
+// 切书 / 关面板:丢掉还没开始加载的旧书队列。正在飞的那张不打断(打断 = 重下,更慢)。
+// 被丢掉的状态回到 idle,下次再打开同一本书时 prepareSprite 会重新入队。
+export const resetSpriteQueue = () => {
+  for (const st of queue.splice(0)) st.status = 'idle'
+}
+
+// 登记一张雪碧图并排进串行队列(幂等:同一个地址只登记一次)。返回它的 key。
 export const prepareSprite = (s) => {
   if (!s || !s.raw) return ''
   const key = spriteKeyOf(s.raw, s.referer)
   if (!key) return ''
-  if (states.has(key)) return key
+  if (states.has(key)) {
+    // 被切书清出队列(idle)的那张:重新入队前要先把状态改回 loading,否则 pump 会跳过它
+    const old = states.get(key)
+    if (old.status === 'idle') { old.status = 'loading'; old.at = Date.now(); enqueue(old) }
+    return key
+  }
   const broken = isHttp(key) && directBrokenHosts.has(hostOf(key))
   const first = broken ? (ehProxyImageSrc(s.raw, '', s.referer) || key) : key
   // ★ 必须用 reactive() 包一层再存进 Map:reactive(Map) 的 get 返回的是代理,
@@ -93,7 +144,7 @@ export const prepareSprite = (s) => {
     raw: s.raw, referer: s.referer, at: Date.now(), tries: 0, img: null
   })
   states.set(key, st)
-  startProbe(st)
+  enqueue(st)
   return key
 }
 
@@ -140,5 +191,6 @@ export const retrySprite = (s) => {
   st.tries = 0
   st.at = Date.now()
   st.trySrc = key || st.trySrc
-  startProbe(st)
+  // 用户点了 ↻:插到队首,但仍走串行(不与正在飞的那张并发)
+  enqueue(st, true)
 }

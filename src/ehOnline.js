@@ -37,10 +37,6 @@ export const ehListUrl = (setting, { source = 'front', query = '', cursor = null
   // 语言照 JHenTai 的做法并进 f_search(写进查询串:`language:"chinese"`)
   let search = kw
   if (filter && filter.language) search = (search ? search + ' ' : '') + `language:"${filter.language}"`
-  // 黑名单标签:EH 搜索语法里 `-tag` 是排除;多词标签要写成下划线形式
-  if (filter && Array.isArray(filter.blacklist) && filter.blacklist.length) {
-    search = (search ? search + ' ' : '') + filter.blacklist.map(t => '-' + String(t).trim().replace(/\s+/g, '_')).join(' ')
-  }
   if (search) params.push('f_search=' + encodeURIComponent(search))
   if (filter) {
     if (filter.fCats) params.push('f_cats=' + filter.fCats)

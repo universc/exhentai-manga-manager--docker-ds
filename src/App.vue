@@ -108,19 +108,21 @@
                   <el-option :label="$t('m.all')" value=""></el-option>
                   <el-option :label="$t('m.bookmarkOnly')" value="mark"></el-option>
                   <!-- 合集:本地与在线**同一套**(用户要求绅士漫画合集和本地一样)。
-                       「隐藏」仍然只有本地有(在线列表没有这个概念)。 -->
-                  <el-option :label="$t('m.collectionOnly')" value="collection"></el-option>
+                       「隐藏」仍然只有本地有(在线列表没有这个概念)。
+                       「仅合集」不出现于 EH 在线:它会把站点列表换成合集聚合 -->
+                  <el-option v-if="!ehOnlineActive" :label="$t('m.collectionOnly')" value="collection"></el-option>
                   <el-option v-if="!onlineActive" :label="$t('m.hiddenOnly')" value="hidden"></el-option>
                   <el-option :label="$t('m.recentReadOnly')" value="recentRead"></el-option>
                 </el-option-group>
                 <!-- 绅士漫画:这一整组排序都不显示(站点列表本身就是按更新时间倒序) -->
                 <el-option-group v-if="!wnacgActive" :label="$t('m.sort')">
                   <el-option :label="$t('m.shuffle')" value="shuffle"></el-option>
-                  <el-option :label="$t('m.addTime')" value="addTime"></el-option>
-                  <el-option :label="$t('m.mtime')" value="mtime"></el-option>
-                  <el-option :label="$t('m.postTime')" value="postTime"></el-option>
+                  <!-- EH 在线的书这些字段恒 null/恒 0,排了等于没排 → 只在这一来源下隐藏 -->
+                  <el-option v-if="!ehOnlineActive" :label="$t('m.addTime')" value="addTime"></el-option>
+                  <el-option v-if="!ehOnlineActive" :label="$t('m.mtime')" value="mtime"></el-option>
+                  <el-option v-if="!ehOnlineActive" :label="$t('m.postTime')" value="postTime"></el-option>
                   <el-option :label="$t('m.rating')" value="rating"></el-option>
-                  <el-option :label="$t('m.readCount')" value="readCount"></el-option>
+                  <el-option v-if="!ehOnlineActive" :label="$t('m.readCount')" value="readCount"></el-option>
                   <el-option :label="$t('m.artist')" value="artist"></el-option>
                   <el-option :label="$t('m.title')" value="title"></el-option>
                   <el-option :label="$t('m.page')" value="page"></el-option>
@@ -770,6 +772,9 @@ const ONLINE_VIEWER_WRITE_IDS = new Set([
   'downloadGallery', 'downloadGalleryOriginal',
   'wnacgDlSeries'
 ])
+// EH 在线列表没有这些排序所依赖的字段(见 ehOnline.js galleryToBook:posted=null、readCount=0、
+// 无入库/修改时间),「仅合集」也不是在线列表的东西 → 下拉里不显示,记忆里的旧值要回落
+const EH_ONLINE_HIDDEN_SORTS = ['collection', 'addTime', 'mtime', 'postTime', 'readCount']
 const LOCAL_VIEWER_WRITE_IDS = new Set([
   'getMetadata', 'resetMetadata', 'moveFile', 'deleteFile', 'toggleHidden',
   'pasteTag', 'getMetadataFromLink',
@@ -1488,6 +1493,10 @@ export default defineComponent({
     wnacgActive () {
       return this.onlineSource === 'wnacg'
     },
+    // EH 在线(不含绅士漫画):下拉里要隐藏「仅合集 / 添加时间 / 修改时间 / 上传时间 / 阅读次数」
+    ehOnlineActive () {
+      return this.onlineActive && this.onlineSource === 'eh'
+    },
     // 紳士漫畫 版块菜单(排序/筛选下拉里直接用)
     wnacgSectionOptions () {
       const base = this.wnacgRankMode ? WNACG_RANK_SECTIONS : WNACG_SECTIONS
@@ -1763,6 +1772,7 @@ export default defineComponent({
       // 先恢复新来源自己的排序:本 watcher 声明早于 wnacgActive watcher,同一 flush 内先跑,
       // 后面那些「本地专用排序 → 站点版块」的逻辑才是基于已恢复的值判断的
       this.restoreSortState(!oldKey)
+      this.sanitizeSortForSource()
       if (this.bookList && this.bookList.length) this.handleSortChange(this.sortValue, this.bookList)
       const store = (k, v) => { try { localStorage.setItem('emmEhFilter:' + k, JSON.stringify(v)) } catch (e) { /* 忽略 */ } }
       // 只在内容真的变了才写盘:没改动还写一次,等于把「可能被误裁过的内存版本」落盘
@@ -2041,6 +2051,8 @@ export default defineComponent({
       // 设置就绪后才算得出 filterLibKey:先恢复该来源的排序,再取列表 ——
       // 否则第一次 loadBookList 会按默认值/上一次的来源去拉(历史视图还会白打站点请求)
       this.restoreSortState(true)
+      // 启动就停在在线库(框里勾了 EH 在线)时,这里同样要清洗,否则脏排序会带进首屏
+      this.sanitizeSortForSource()
       if (this.setting.loadOnStart) {
         // 扫描内部会先返回现有列表再后台扫,不需要先调一次 loadBookList():
         // 以前先 loadBookList() 再 loadBookList(true),同一份书架被取两遍,启动白等一轮 IPC
@@ -3178,6 +3190,15 @@ export default defineComponent({
       }
       if (!isStartup) { this.sortValue = 'addDescend'; this.sortDirection_ = 'desc' }
       this.saveSortState()
+    },
+    // 切来源后按「当前来源支持什么」清洗排序值。EH 在线的记忆里可能存着已下线的项
+    // (仅合集 / 入库·修改·发布时间 / 阅读次数):下拉里已经没有它们,留在 sortValue 里
+    // 就成了「下拉空白、列表却仍按它排」的僵尸状态 → 回落站点原序,并立刻重排 +
+    // 经 saveSortState 把规范化后的值写回该来源的槽(下次启动不再重复回退)。
+    sanitizeSortForSource () {
+      if (!this.ehOnlineActive) return
+      if (!EH_ONLINE_HIDDEN_SORTS.includes(String(this.sortBaseValue || ''))) return
+      this.handleSortChange('', this.bookList)
     },
     // 点击箭头切换排序方向
     toggleSortDirection () {

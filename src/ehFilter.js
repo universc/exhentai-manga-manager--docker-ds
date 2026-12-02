@@ -36,12 +36,6 @@ export const EH_FILTER_STORE_KEY = 'emmEhFilter'
 // 混在按库快照里 → 切库时被另一个库的旧快照整份盖掉 → 用户看到「保存不了 / 时有时无」。
 export const EH_BLACKLIST_STORE_KEY = 'emmEhBlacklist'
 
-// 自愈是否已经做过一次(标记要落盘,不能只用内存 flag):
-// 用户把黑名单**删空**后,别的库的旧快照里还留着词条 → 下次启动全局又为空,
-// 若每次都重跑并集,被删掉的词条会反复被捞回来。标记只在「真的合并过」时写,
-// 没合并(全局本来有 / 快照全空)不写,否则以后升级永远不再自愈。
-const EH_BLACKLIST_HEALED_KEY = 'emmEhBlacklistHealed'
-
 // 标签归一化,只做四件事:小写、下划线转空格、连续空白压一个、去首尾。
 // 黑名单的匹配与去重共用这一个口径 —— 'Full_Color' / ' FULL  COLOR ' / 'full color' 是同一条。
 export const normTag = (s) => String(s || '').replace(/_/g, ' ').replace(/\s+/g, ' ').trim().toLowerCase()
@@ -68,68 +62,24 @@ export const saveGlobalBlacklist = (v) => {
   } catch (e) { /* 隐私模式等写不了就算了,只是不记忆 */ }
 }
 
-// ★为什么需要自愈:1.18.x 起用户的黑名单实际活在「按库快照」emmEhFilter:<库> 里,
-//   而全局键一旦被写成空值(老版本迁移时必然写一次),overlayGlobalBlacklist 就会用空值
-//   覆盖所有来源 —— 词条全丢且**不可自愈**。所以首次读取全局键时,若它是空的,
-//   就把所有按库快照的黑名单取并集合并回来。只做一次(落盘标记 + 模块级 flag)、只增不减。
-let blacklistHealed = false
-export const healGlobalBlacklist = () => {
-  if (blacklistHealed) return
-  blacklistHealed = true
-  try {
-    if (localStorage.getItem(EH_BLACKLIST_HEALED_KEY)) return   // 跨会话已自愈过:不再重跑,免把用户删空的词条捞回来
-    let cur = normalizeBlacklist(null)
-    try { cur = normalizeBlacklist(JSON.parse(localStorage.getItem(EH_BLACKLIST_STORE_KEY) || 'null')) } catch (e) { /* 坏了当作空 */ }
-    if (cur.blacklist) return                       // 已有内容:只增不减,不再动用户的词条
-    const terms = []
-    const seen = new Set()
-    let enabled = false
-    let keys = []
-    try { keys = Object.keys(localStorage) } catch (e) { keys = [] }
-    for (const k of keys) {
-      if (!k.startsWith(EH_FILTER_STORE_KEY + ':')) continue
-      let snap = null
-      try { snap = JSON.parse(localStorage.getItem(k) || 'null') } catch (e) { continue }
-      const n = normalizeBlacklist(snap)
-      if (n.blacklistEnabled) enabled = true
-      for (const t of n.blacklist.split(/[,，、]+/).map(s => s.trim()).filter(Boolean)) {
-        const key = normTag(t)
-        if (!key || seen.has(key)) continue
-        seen.add(key)
-        terms.push(t)                               // 保留首次出现的原写法
-      }
-    }
-    if (!terms.length) return
-    saveGlobalBlacklist({ blacklist: terms.join(','), blacklistEnabled: enabled })
-    localStorage.setItem(EH_BLACKLIST_HEALED_KEY, '1')          // 只有真合并了才留标记
-    console.log('[filter] 黑名单自愈合并', terms.length, '条')
-  } catch (e) {
-    // 隐私模式等 localStorage 不可用:内存内照常工作,不把异常抛到界面
-    console.warn('[filter] 黑名单自愈失败', (e && e.message) || e)
-  }
-}
-
+// 全局黑名单的当前值。★判定只看「键在不在」(raw !== null),不看「内容是否为空」:
+//   用户主动清空(键在、值为空)→ 返回空对象,尊重用户;从没写过(键不在)→ 返回 null,
+//   由 overlayGlobalBlacklist 回落到快照自带的那份。以前这里会把「读到的空」写死回全局键,
+//   首次读取就把空值永久落盘 —— 那是词条丢失的真正元凶,已删。
 export const loadGlobalBlacklist = () => {
-  // 自愈必须在读之前:全局键已经被写成空值时,只有并集能把词条救回来
-  healGlobalBlacklist()
-  try {
-    const raw = localStorage.getItem(EH_BLACKLIST_STORE_KEY)
-    if (raw) return normalizeBlacklist(JSON.parse(raw))
-  } catch (e) { /* 解析失败就往下走迁移,当作新键不存在 */ }
-  // 迁移:老版本把黑名单混在全局筛选(emmEhFilter)里,搬一次过来再落盘。
-  // 不迁移的话老用户升级后黑名单会突然变空(等于把过滤规则全放出来)。
-  let migrated = normalizeBlacklist(null)
-  try {
-    const old = JSON.parse(localStorage.getItem(EH_FILTER_STORE_KEY) || 'null')
-    if (old && typeof old === 'object') migrated = normalizeBlacklist(old)
-  } catch (e) { /* 老数据坏了就当没有 */ }
-  saveGlobalBlacklist(migrated)
-  return migrated
+  let raw = null
+  try { raw = localStorage.getItem(EH_BLACKLIST_STORE_KEY) } catch (e) { return null }
+  if (raw === null) return null
+  try { return normalizeBlacklist(JSON.parse(raw)) } catch (e) { return null }  // 隐私模式/坏数据:当作没写过,回落快照
 }
 
 // 把全局黑名单盖到一份(可能来自按库快照的)筛选上,返回新对象。
-// 调用方拿到的永远是「补齐 + 黑名单准确」的完整筛选,不用关心它从哪个库来。
-export const overlayGlobalBlacklist = (f) => ({ ...normalize(f), ...loadGlobalBlacklist() })
+// ★读时兜底,不写盘,也永远不扩大词条(写盘式并集自愈已删除)。
+export const overlayGlobalBlacklist = (f) => {
+  const base = normalize(f)
+  const g = loadGlobalBlacklist()
+  return g ? { ...base, ...g } : base
+}
 
 // 默认:分类全开、不限语言/页数、最低评分 1(即「没有任何筛选」)
 // blacklistEnabled = 黑名单总开关。默认关闭:新用户填了黑名单才勾「启用」。
@@ -167,7 +117,7 @@ const normalize = (raw) => {
   out.minimumRating = Number.isFinite(r) ? Math.min(5, Math.max(1, r)) : 1
   out.expunged = !!raw.expunged
   out.torrents = !!raw.torrents
-  // 黑名单标签:逗号(中英文)分隔,也可以直接空格分隔;匹配时不区分大小写
+  // 黑名单标签:逗号(中英文)分隔;匹配时不区分大小写
   out.blacklist = String(raw.blacklist || '').trim()
   // 黑名单总开关。★向后兼容:老版本没有这个字段,而老用户填了黑名单本来就在生效,
   //   所以「字段缺失」时按「黑名单非空 = 启用」推断,绝不能默认成 false 把老用户的黑名单全放出来。
@@ -283,26 +233,47 @@ export const ehFilterMatch = (f, book) => {
   // ⚠ 校验点①:总开关关掉时整段跳过 —— 黑名单里写什么都不参与过滤
   if (x.blacklistEnabled && x.blacklist) {
     // 拆分结果缓存:列表里几千本书逐本调用,不要每次都 split
-    let terms = blacklistCache.get(x)
-    if (!terms) {
-      terms = x.blacklist.split(/[,，、]+/).map(t => normTag(t)).filter(Boolean)
-      if (!terms.length) terms = [normTag(x.blacklist)]
-      blacklistCache.set(x, terms)
+    let parsed = blacklistCache.get(x)
+    if (!parsed) {
+      const list = x.blacklist.split(/[,，、]+/).map(t => t.trim()).filter(Boolean)
+      const bare = new Set()
+      const byNs = new Map()
+      for (const t of (list.length ? list : [String(x.blacklist)])) {
+        const i = t.indexOf(':')
+        // 可选命名空间前缀(`female:full color`):冒号前非空才是前缀,只进 byNs、不进裸名集合
+        // (否则前缀就失去区分作用)。没有前缀的词条按裸名 —— 含 ':x' 这种冒号开头的写法。
+        if (i <= 0) { bare.add(normTag(i === 0 ? t.slice(1) : t)); continue }
+        const ns = normTag(t.slice(0, i))
+        const name = normTag(t.slice(i + 1))
+        if (!ns || !name) continue
+        if (!byNs.has(ns)) byNs.set(ns, new Set())
+        byNs.get(ns).add(name)
+      }
+      parsed = { bare, byNs }
+      blacklistCache.set(x, parsed)
     }
     // ★为什么必须整标签精确匹配(不是子串):拉黑 color 会命中 watercolor / multicolor print,
     //   把用户没想排的书一起藏了;多词词条也只能匹配「同一个标签」,不能靠 full + color 两个标签拼出来。
-    const hitTerm = (t) => {
-      const n = normTag(t)
-      return !!n && terms.includes(n)
+    // 前缀词条只在本 namespace 下比,裸名词条在任意 namespace 下比 —— 同名标签挂在不同分类才区分得开。
+    const { bare, byNs } = parsed
+    const hit = (ns, tag) => {
+      const n = normTag(tag)
+      if (!n) return false
+      if (bare.has(n)) return true
+      const set = byNs.get(normTag(ns))
+      return !!set && set.has(n)
     }
     const tags = (book.tags && typeof book.tags === 'object') ? book.tags : {}
     for (const k of Object.keys(tags)) {
       const arr = tags[k]
       if (!Array.isArray(arr)) continue
-      if (arr.some(hitTerm)) return false
+      if (arr.some(t => hit(k, t))) return false
     }
-    // 保留既有「命中 category」能力(有的书分类只写在 category 上),同样精确
-    if (hitTerm(book.category)) return false
+    // 只有「词条本身就是 EH 的英文分类名」才允许比 book.category:
+    // 在线书的 category 是中文名(如「同人志」),英文词条不该命中它;
+    // 而本地库里确实存在只有 category 没有 tags 的书,完全删掉会漏。
+    const cat = normTag(book.category)
+    if (cat && EH_FILTER_CATEGORIES.some(c => normTag(c.name) === cat) && bare.has(cat)) return false
   }
   return true
 }
@@ -322,11 +293,6 @@ export const ehFilterParams = (f) => {
   if (x.pageAtLeast != null) out.pageAtLeast = x.pageAtLeast
   if (x.pageAtMost != null && (x.pageAtLeast == null || x.pageAtMost >= x.pageAtLeast)) out.pageAtMost = x.pageAtMost
   if (x.minimumRating > 1) out.minimumRating = x.minimumRating
-  // 黑名单交给 EH 自己排(搜索语法 -tag);本地的就地过滤仍然保留(离线列表也生效)
-  // ⚠ 校验点③:只在勾了「启用黑名单」时才把 -tag 发给 EH
-  if (x.blacklistEnabled && x.blacklist) {
-    const terms = x.blacklist.split(/[,，、]+/).map(t => t.trim()).filter(Boolean)
-    if (terms.length) out.blacklist = terms
-  }
+  // 黑名单只做本地过滤(见 ehFilterMatch):投喂给站点的 -词条 会把「首页最新」变成「搜索结果」,还会让列表骤减
   return out
 }
