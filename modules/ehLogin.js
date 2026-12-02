@@ -75,16 +75,17 @@ const ensureEhCookies = (cookieString) => {
   return Object.entries(jar).map(([k, v]) => `${k}=${v}`).join('; ')
 }
 
-// ---------- 出网选路:完全照 JHenTai 的口径 ----------
-// JHenTai 的做法(已对照 002/JHenTai-8.0.16-334 源码确认):
-//   · 图片本体由 Flutter 的图片栈**直连** H@H 节点:不带 cookie、不带代理、不转码
-//     (lib/src/widget/eh_image.dart:205-258,用的是 ExtendedNetworkImageProvider)
-//   · 站点页(HTML / API)才走用户配置的代理(lib/src/network/eh_request.dart:89-96 全局代理)
-// 本机实测也完全吻合(2026-11-06):
-//   · H@H 图片节点 *.hath.network:直连 8/8 成功(334ms–2.7s),经代理 7/8 失败(ECONNRESET)
-//   · 站点页 e-hentai.org:直连 15s 超时,经代理 443ms–4s 成功
-// 所以这里不再做「健康度/heuristic 探测」,直接按目标域名硬分:
-//   图片节点 → 直连;其余 → 用调用方给的 proxy(没配就直连)。
+// ---------- 出网选路:**有代理就用代理,没代理才直连** ----------
+// ★ 2026-12 改口径(用户要求)。以前照 JHenTai 的做法「H@H 图片节点一律直连」,
+//   依据是 2026-11-06 的一次实测(直连 8/8 成功 334ms–2.7s、经代理 7/8 ECONNRESET)。
+//   但那个结论只在「不挂代理也能通」的网络下成立。同一个用户、同一个代理,2026-12-03 实测:
+//     · 直连 H@H + keepAlive + Referer:38,423ms / 46,073ms
+//     · 经代理同一张图:             2,370ms / 10,410ms   ← 快 16~19 倍
+//   也就是说「强制直连」在有代理的用户那里是纯粹的拖慢,还让预览图看起来像加载失败。
+//
+//   现在:图片节点与站点页**同一套口径** —— 配了代理就挂代理,没配代理才直连。
+//   isEhImageHost 仍然保留,但它不再决定「走不走代理」,只用来判断
+//   「这个地址能不能回图片页换 H@H 节点」(见 index.js / web-server.js 的 isHathNode)。
 const isEhImageHost = (urlOrHost) => {
   const raw = String(urlOrHost || '').trim()
   if (!raw) return false
@@ -98,8 +99,11 @@ const isEhImageHost = (urlOrHost) => {
   return bare.endsWith('.hath.network')
 }
 
-// 图片节点一律直连(JHenTai 同口径)。返回 true 表示「这个请求不该挂代理」。
-const shouldBypassProxy = (url) => isEhImageHost(url)
+// 返回 true 表示「这个请求不该挂代理」。
+// ★ 现在只有「调用方根本没配代理」时才成立 —— 有代理就一律用它(含 H@H 图片节点),
+//   没代理才直连。以前这里写的是 isEhImageHost(url),等于无论有没有代理都把
+//   *.hath.network 强行掰成直连,实测比代理慢 16~19 倍。
+const shouldBypassProxy = (url, proxy) => !String(proxy || '').trim()
 
 // 代理地址归一化:用户习惯直接填 `127.0.0.1:7890`,而 HttpsProxyAgent 要的是带协议的 URL。
 // 以前不补协议会直接抛 `Invalid URL`(实测:设置里明明填了代理,却一直「连接失败」)。
@@ -354,8 +358,8 @@ const requestWithRedirects = async (url, options, depth, carriedCookies) => {
   }
   discardRedirectBody(res)
   const nextOptions = { ...options }
-  // 跟随时同样遵守「图片节点不挂代理」:H@H 节点之间切换保持直连
-  if (nextOptions.proxy && shouldBypassProxy(nextUrl)) delete nextOptions.proxy
+  // 跟随时用同一套选路口径:配了代理就一直挂着,没配代理本来就没有 proxy 可删
+  if (shouldBypassProxy(nextUrl, nextOptions.proxy)) delete nextOptions.proxy
   const method = String(options.method || 'GET').toUpperCase()
   if ((status === 301 || status === 302 || status === 303) && method !== 'GET' && method !== 'HEAD') {
     nextOptions.method = 'GET'
@@ -427,7 +431,7 @@ const pageCacheStats = () => ({ entries: pageCache.size, ttlMs: PAGE_CACHE_TTL_M
 // ★ 站点页走页面缓存(opts.cache === false 可关闭;stream/raw 不缓存)。
 const request = async (url, options = {}) => {
   const opts = options || {}
-  const viaProxyOpts = (opts.proxy && shouldBypassProxy(url))
+  const viaProxyOpts = shouldBypassProxy(url, opts.proxy)
     ? Object.assign({}, opts, { proxy: '' })
     : opts
 

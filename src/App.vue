@@ -1223,10 +1223,13 @@ export default defineComponent({
     },
     // 是否已经翻到「在线库的最后一页」。
     // 在线库的分页是按「每页数量」切 onlineItems 的,所以最后一页 = 总页数那页。
+    // ★ 口径必须与 customChunk 一致:切页只数「本地筛选后仍然可见」的条目,
+    //   拿 onlineItems.length 算会把被黑名单筛掉的条目也当成能铺格子的,
+    //   总页数偏大 → 用户翻到「最后一页」其实早就没内容了,而真正的下一页永远排不到。
     onlineAtLastPage () {
       if (!this.onlineActive) return false
       const pageSize = Math.max(1, Number(this.setting.pageSize) || 42)
-      const totalPages = Math.max(1, Math.ceil((this.onlineItems || []).length / pageSize))
+      const totalPages = Math.max(1, Math.ceil(this.onlineVisibleCount() / pageSize))
       return (Number(this.currentPage) || 1) >= totalPages
     },
     // 底部「没有更多了」/「加载失败,点击重试」是否要显示。
@@ -7604,13 +7607,44 @@ export default defineComponent({
       return fresh.length
     },
     // 补到至少 need 条(单次最多补 8 页,避免一口气连打二十几个请求)
+    // ★ 2026-12 修正「按 onlineItems.length 判断够不够」这个口径(用户反馈:
+    //   "EH在线黑名单筛选会令显示漫画减少,无法进入下一页")。
+    //   以前 need 是按「EH 原始条目数」算的,而黑名单在**本地**二次过滤(见 ehFilterMatch),
+    //   站点不知道这些条目会被丢掉 → 40 条里被筛剩 5 条也算"够了",
+    //   于是分页器只剩第 1 页,永远翻不到下一页。
+    //   现在改成按「过完本地筛选后还剩多少条」算:不够就继续翻 EH 页。
     async fillOnlineUpTo (need) {
       let guard = 0
-      while (this.onlineItems.length < need && this.onlineHasMore && guard < 8) {
+      // 补页前先算一次已可见条数作为基线(不重复算:每轮只算新增的那部分)
+      while (this.onlineVisibleCount() < need && this.onlineHasMore && guard < 8) {
         const n = await this.appendEhPage()
         guard += 1
         if (!n) break
       }
+    },
+    // 「过完本地筛选后,实际上能铺成卡片的有多少条」——
+    // EH在线 分页的唯一口径。黑名单/语言/页数/评分这些本地条件会砍掉一部分条目,
+    // 所以不能拿 onlineItems.length 当"够不够填满这一页"的依据。
+    // ★ 带缓存:分页器 / 补页循环 / 滚动判定会反复问,而每问一次都要把整页
+    //   (最多 600 条)重新映射成书对象再跑一遍 ehFilterMatch —— 那是 O(n²)。
+    //   缓存键 = 「筛选对象的引用 + 条目数组的引用 + 长度」:
+    //   筛选变了(saveEhFilter 产生新对象)或列表变长了(appendEhPage 换新数组)就自然失效。
+    onlineVisibleCount () {
+      const items = this.onlineItems || []
+      if (!items.length) return 0
+      if (!ehFilterIsActive(this.ehFilter)) return items.length
+      const f = this.ehFilter
+      const c = this._onlineVisCache
+      if (c && c.filter === f && c.items === items && c.len === items.length) return c.n
+      // 在线条目没有 isCollection,直接用 ehFilterMatch 判;异常条目算作可见(不误杀)
+      let n = 0
+      for (const it of items) {
+        try {
+          if (ehFilterMatch(f, galleryToBook(it))) n += 1
+        } catch (e) { n += 1 }
+      }
+      this._onlineVisCache = { filter: f, items, len: items.length, n }
+      return n
     },
     // 排行模式开关:下拉换成站点收藏榜的分类,并从「全部分类」重新拉
     // (sortBaseValue 的 setter 会负责清列表、重新加载)
@@ -7940,7 +7974,8 @@ export default defineComponent({
       //   现在只有当前页 == 分页器最后一页、并且滚到该页底部,才补下一页数据。
       if (!force) {
         const pageSize = Math.max(1, Number(this.setting.pageSize) || 42)
-        const totalPages = Math.max(1, Math.ceil((this.onlineItems || []).length / pageSize))
+        // 同上:总页数按「筛选后可见条数」算,否则有黑名单时永远算不出"已经在最后一页"
+        const totalPages = Math.max(1, Math.ceil(this.onlineVisibleCount() / pageSize))
         if ((Number(this.currentPage) || 1) < totalPages) return
       }
       // 改「每页数量」等操作期间先压住自动补页(见 handleSizeChange)
@@ -8001,10 +8036,12 @@ export default defineComponent({
         if (this.onlineItems.length) {
           this.applyOnlineList()
           try {
-            const before = this.onlineItems.length
+            // ★ 用「筛选后可见条数」判断够不够(见 fillOnlineUpTo 的说明):
+            //   带黑名单时 onlineItems 可能有 40 条却只剩 5 条能显示,按条数算会永远停在第一页。
+            const before = this.onlineVisibleCount()
             await this.fillOnlineUpTo((Number(this.currentPage) || 1) * (Number(this.setting.pageSize) || 42))
-            // 补到了新页:再 apply 一次,不然新取到的条目在界面上看不到(要等下次滚动)
-            if (this.onlineItems.length > before) this.applyOnlineList()
+            // 补到了新内容才再 apply 一次,不然新取到的条目在界面上看不到(要等下次滚动)
+            if (this.onlineVisibleCount() > before) this.applyOnlineList()
           } catch (e) { /* 补页失败不影响已显示的内容 */ }
           this.onlineReloading = false
           return

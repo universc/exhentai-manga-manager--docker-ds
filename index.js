@@ -317,13 +317,14 @@ const insideServeRoots = (target) => {
 
 // 本地超分模型目录:<数据目录>/models/upscale/<模型 id>
 localModels.init(STORE_PATH)
-// H@H 图片节点(*.hath.network,多用非标端口)经代理会 ECONNRESET —— 这正是
-// modules/ehLogin.js 的 shouldBypassProxy() 单独放行它的原因。图片现在由 Chromium
-// 自己的网络栈直连,所以浏览器侧的 bypass 列表必须与之一致,否则图片又全被塞进代理。
-// ⚠ 这里**不能**加 `<-loopback>`:它是「减去隐式规则」,含义是让 localhost 也走代理
+// ★ 2026-12 起:**有代理就用代理,没代理才直连** —— 图片节点(*.hath.network)与站点页
+// 同一套口径。以前这里把 *.hath.network 放进 bypass 名单,让 Chromium 直连 H@H 节点;
+// 实测在有代理的环境里,直连一张 252KB 的预览雪碧图要 38~46 秒,走代理只要 2~10 秒。
+// 现在留空:配了代理时 Chromium 里所有请求(含 hath.network 的封面)都走代理。
+// ⚠ 这里**不能**写 `<-loopback>`:它是「减去隐式规则」,含义是让 localhost 也走代理
 //   (Chromium 默认已隐式 bypass loopback)。加上就会把远程模式的 http://127.0.0.1:<port>
-//   界面地址塞进用户的代理 → 远程模式直接打不开。
-const PROXY_BYPASS_RULES = '*.hath.network'
+//   界面地址塞进用户的代理 → 远程模式直接打不开。留空则隐式规则原样保留,远程模式不受影响。
+const PROXY_BYPASS_RULES = ''
 
 // ---------- 系统代理兜底 ----------
 // 用户经常是「浏览器能上 EH、应用上不了」:浏览器走系统代理(Clash 等),而 setting.proxy 是空的。
@@ -10519,7 +10520,7 @@ const applySetting = async (receiveSetting) => {
     session.defaultSession.setProxy({
       mode: 'fixed_servers',
       proxyRules: receiveSetting.proxy,
-      // 与启动时同一份 bypass:H@H 图片必须直连,否则保存设置后图片又开始被代理截断
+      // 与启动时同一份 bypass(现在为空):有代理就全部走代理,含 H@H 图片节点
       proxyBypassRules: PROXY_BYPASS_RULES
     }).catch((e) => console.error('setProxy failed', e))
   }

@@ -464,9 +464,11 @@ export const mergeDetailIntoBook = (book, detail) => {
 // 取图有两条路,选哪条取决于「这个地址由谁去取」:
 //   ① 直连:把归一化后的 https 原地址交给 <img>,由 Chromium 自己的网络栈取 ——
 //      连接池、HTTP 缓存、并发全都回来了(以前每个预览格都要跨进程转发一次)。
-//      前提在主进程侧:defaultSession 配了用户设置的代理,并把 *.hath.network 放进
-//      proxyBypassRules(见 index.js 的 PROXY_BYPASS_RULES),ehgt.org / e-hentai.org 的
+//      前提在主进程侧:defaultSession 配了用户设置的代理(Chromium 侧不再 bypass
+//      *.hath.network,见 index.js 的 PROXY_BYPASS_RULES),ehgt.org / e-hentai.org 的
 //      图片请求由 webRequest 补 Referer(站点校验收图来源,缺了 403)。
+//      ★ 2026-12:预览图已改用 ②(ehSprite.js 统一走 ehProxyImageSrc);
+//        直连只在「根本没配代理」时才有意义。
 //   ② 代理:emm-eh:// 自定义协议(桌面)/ /api/ex-image(网页版),由主进程/服务端带 Cookie 与代理取回。
 // ⚠ 绅士漫画(wnacg)的图床不在那份 bypass 名单里,直连会被代理截断 → 必须继续走代理。
 // ⚠ exhentai.org 同样不直连:EX 的图必须带 sadpanda 那套登录 Cookie,而 Chromium 的
