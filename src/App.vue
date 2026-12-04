@@ -8240,9 +8240,18 @@ html
     padding-left: 0 !important
     padding-right: 0 !important
   // 卡片跳过屏外渲染,大幅降低滚动掉帧(尺寸跟随封面设置)
+  // ★ 2026-12 修「滚动时主界面上下抖」的根因:
+  //   contain-intrinsic-size 是「屏外元素的高度估算」。以前这里写死
+  //   `cover-size * 1.72 + 30`,而 --emm-cover-size 是**宽度**:用户默认 220 宽、
+  //   卡片高 360 → 估算成 220*1.72+30 = 408px,实测真实卡片只有 368px,**每行高估 40px**。
+  //   后果:浏览器按 408/张 算 scrollHeight(比实际大),滚到那些元素进入视口、
+  //   content-visibility 换成真实 368 时,scrollHeight 突然变小 → scrollTop 被夹回
+  //   → 视觉上就是「内容往回跳一下」的抖动,越往下滚越明显(误差逐行累积)。
+  //   现在估算直接用真实设置值:宽 = 卡片宽 + 左右 gap,高 = 卡片高 + 上下 gap。
+  //   ⚠ 这两个变量由 utils.js 的 applyCoverStyle 写入(:root),缺省值兜住老数据。
   .book-card-frame
     content-visibility: auto
-    contain-intrinsic-size: calc(var(--emm-cover-size, 220px) + 14px) calc(var(--emm-cover-size, 220px) * 1.72 + 30px)
+    contain-intrinsic-size: calc(var(--emm-card-width, var(--emm-cover-size, 220px)) + var(--emm-card-gap-h, 6px) * 2) calc(var(--emm-card-height, 360px) + var(--emm-card-gap-v, 6px) * 2)
   // 三号条状:屏外占位按条高 + 纵向间距,不能再用竖卡的 cover-size×1.72
   // (否则滚动条长度按 400px 算、实际只有 96px,滚起来一跳一跳)
   .card-style-3 .book-card-frame
