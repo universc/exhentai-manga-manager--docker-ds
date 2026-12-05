@@ -260,32 +260,103 @@ export const useAppStore = defineStore('appStore', {
         this.allTags = (res && Array.isArray(res.tags)) ? res.tags : []
       } catch (e) { /* 忽略 */ }
     },
+    // ---------- 任务互斥 ----------
+    // 任务名(给提示用)
+    taskLabelOf (kind) {
+      return ({ translate: '翻译' , colorize: '上色', upscale: '超分', extract: '提取文字' })[kind] || '任务'
+    },
+    // 取书名(提示里必须写清是哪一本,否则批量/多书场景看不出是谁完成了)
+    taskBookTitleOf (book) {
+      if (!book) return '未知漫画'
+      try {
+        const t = this.getDisplayTitle(book)
+        if (t && String(t).trim()) return String(t).trim()
+      } catch (e) { /* 回落 */ }
+      const raw = book.title_jpn || book.title || book.title_cn || ''
+      if (raw) return String(raw)
+      // 最后兜底:文件名
+      try { return this.returnTrimFileName(book) || '未知漫画' } catch (e) { return '未知漫画' }
+    },
+    // 这本书现在是否已经有任务在跑
+    isBookTaskRunning (id) {
+      return !!(id && this.bookTasks && this.bookTasks[id])
+    },
     // 统一任务入口:批量 = 单次任务的复用
+    // ★ 2026-12 起:同一本书**同时只允许一个任务**。
+    //   以前没有任何互斥:连点两次会真的启动两个 runBookAiTask,同一批图被重复处理、
+    //   输出文件互相覆盖,bookTaskProgress 也会被后启动的那个覆盖(进度条乱跳)。
+    //   现在撞上正在跑的任务就直接提示并返回,不再启动第二个。
+    //   返回值:true = 已启动;false = 被拦下(调用方据此统计"跳过了几本")。
     runBookTask (book, kind) {
       const id = book && book.id
-      if (!id) return
+      if (!id) return false
+      const label = this.taskLabelOf(kind)
+      const title = this.taskBookTitleOf(book)
+      if (this.isBookTaskRunning(id)) {
+        const running = this.taskLabelOf(this.bookTasks[id])
+        ElMessage({
+          message: '「' + title + '」正在执行「' + running + '」,请等它结束、或右键封面暂停/中止后再试。',
+          type: 'warning',
+          duration: 4000,
+          showClose: true,
+        })
+        return false
+      }
       const chars = { translate: '翻', colorize: '色', upscale: '分', extract: '字' }
       this.setBookTask(id, kind)
       this.bookTaskPaused = this.bookTaskPaused || {}
       this.bookTaskPaused[id] = false
-      ElMessage({ message: (chars[kind] || '任务') + ' · ' + (book.title_jpn || book.title || '') + ' —— 右键可暂停/中止', type: 'info', duration: 3000 })
+      ElMessage({ message: (chars[kind] || '任务') + ' · ' + title + ' —— 右键可暂停/中止', type: 'info', duration: 3000 })
       runBookAiTask(this, book, kind, (done, total) => {
         const p = this.bookTaskProgress && this.bookTaskProgress[id]
         if (p) p.done = done
       }).then(res => {
-        if (res && res.ok) {
-          // 超分:命中「过滤设置」的图片会被后端跳过,这里单独统计,避免用户以为没执行
-          const skipped = Array.isArray(res.results)
-            ? res.results.filter(r => r && r.res && r.res.skipped).length
-            : 0
-          const extra = skipped ? ',跳过 ' + skipped + ' 张(已达过滤阈值)' : ''
-          ElMessage({ message: (chars[kind] || '任务') + ' 完成(' + res.total + ' 张' + extra + ')', type: 'success', duration: skipped ? 5000 : 3000 })
-        } else if (res && res.error === 'aborted') {
-          ElMessage({ message: (chars[kind] || '任务') + ' 已中止', type: 'warning', duration: 3000 })
-        } else {
-          ElMessage({ message: (chars[kind] || '任务') + ' 结束:' + ((res && res.error) || '未知错误'), type: 'error', duration: 4000 })
+        // ★ 2026-12:提示里必须带书名。以前只说「分 完成(20 张)」,
+        //   批量跑十几本时根本看不出是哪一本完成了。
+        const results = (res && Array.isArray(res.results)) ? res.results : []
+        // 成功 / 跳过 / 失败 分开数:以前只要 ok 就报"完成 N 张",
+        // 即使每张都失败(比如任务期间移动了文件夹)也一样报完成。
+        let okCount = 0, skippedCount = 0, failedCount = 0
+        for (const r of results) {
+          if (!r) continue
+          if (r.error) { failedCount += 1; continue }
+          if (r.res && r.res.ok === false) { failedCount += 1; continue }
+          if (r.res && r.res.skipped) { skippedCount += 1; continue }
+          okCount += 1
         }
+        if (res && res.error === 'aborted') {
+          ElMessage({ message: '「' + title + '」' + label + '已中止', type: 'warning', duration: 3000, showClose: true })
+          return
+        }
+        if (!res || !res.ok) {
+          ElMessage({ message: '「' + title + '」' + label + '结束:' + ((res && res.error) || '未知错误'), type: 'error', duration: 5000, showClose: true })
+          return
+        }
+        const parts = []
+        if (okCount) parts.push('成功 ' + okCount + ' 张')
+        if (skippedCount) parts.push('跳过 ' + skippedCount + ' 张(已达过滤阈值)')
+        if (failedCount) parts.push('失败 ' + failedCount + ' 张')
+        const detail = parts.length ? parts.join(',') : ('共 ' + res.total + ' 张')
+        // 一张都没成功 → 按失败报,别用绿色"完成"掩盖
+        if (failedCount && !okCount && !skippedCount) {
+          const sample = results.find(r => r && (r.error || (r.res && r.res.ok === false)))
+          const why = (sample && (sample.error || (sample.res && sample.res.error))) || ''
+          ElMessage({
+            message: '「' + title + '」' + label + '全部失败(' + failedCount + ' 张)' + (why ? ':' + why : ''),
+            type: 'error',
+            duration: 6000,
+            showClose: true,
+          })
+          return
+        }
+        ElMessage({
+          message: '「' + title + '」' + label + '完成(' + detail + ')',
+          type: failedCount ? 'warning' : 'success',
+          duration: (skippedCount || failedCount) ? 6000 : 3000,
+          showClose: true,
+        })
       })
+      return true
     },
     setBookTask (id, kind) {
       if (!this.bookTasks) this.bookTasks = {}

@@ -9814,8 +9814,60 @@ const moveArchiveExtracted = async (archivePath, targetDir, opts = {}) => {
   }
 }
 
-ipcMain.handle('move-local-book', async (event, oldPath, folderArr) => {
+// 正在执行 AI 任务(超分/翻译/上色/提取文字)的书籍集合。
+// ★ 为什么必须在主进程拦:任务拿的是**绝对路径快照**(见 aiTasks.js 的 listBookImages),
+//   文件一旦被搬走,后续每一张都会 stat 失败("找不到原图"),任务表面还报完成。
+//   渲染进程那边的按钮禁用只是提示,真正的闸门放在这里,任何入口都绕不过去。
+const taskBusyBookIds = new Set()
+const taskBusyBookPaths = new Map()   // id -> 任务开始时的 filepath(移动后仍能对上)
+ipcMain.handle('book-task-begin', async (event, { id, filepath } = {}) => {
+  const key = String(id || '')
+  if (!key) return { ok: false }
+  taskBusyBookIds.add(key)
+  if (filepath) taskBusyBookPaths.set(key, String(filepath))
+  else taskBusyBookPaths.delete(key)
+  return { ok: true }
+})
+ipcMain.handle('book-task-end', async (event, { id } = {}) => {
+  const key = String(id || '')
+  taskBusyBookIds.delete(key)
+  taskBusyBookPaths.delete(key)
+  return { ok: true }
+})
+// 这本书(按 id 或按当前路径)是否有任务在跑
+// ⚠ 路径比较要同时兼容「」和「/」:Windows 上主进程给的通常是「」,
+//   但网页版/远程模式、以及用户手填的库路径可能是「/」—— 只认 path.sep 会漏判。
+const normPath = (s) => String(s || '').replace(/\\/g, '/').replace(/\/+$/, '')
+const isSameOrChild = (parent, child) => {
+  const a = normPath(parent)
+  const b = normPath(child)
+  if (!a || !b) return false
+  if (a === b) return true
+  return b.startsWith(a + '/')
+}
+const isBookTaskBusy = (id, filepath) => {
+  const key = String(id || '')
+  if (key && taskBusyBookIds.has(key)) return true
+  const p = String(filepath || '')
+  if (!p) return false
+  for (const [bid, bpath] of taskBusyBookPaths) {
+    if (!taskBusyBookIds.has(bid)) continue
+    if (!bpath) continue
+    // 双向:移动目标是任务书本身,或落在任务书目录里,都算冲突
+    if (isSameOrChild(bpath, p) || isSameOrChild(p, bpath)) return true
+  }
+  return false
+}
+
+ipcMain.handle('move-local-book', async (event, oldPath, folderArr, bookId) => {
   try {
+    // ★ 有任务在跑 → 拒绝移动并说明原因。
+    //   以前允许移动:任务里剩下的每一张图都会失败,而完成提示还显示"完成 N 张"。
+    if (isBookTaskBusy(bookId, oldPath)) {
+      const msg = '「移动」被拒绝:这本书正在执行任务(超分/翻译/上色/提取文字),请等它结束或先在封面上右键「中止任务」。'
+      sendMessageToWebContents(msg)
+      return { ok: false, error: 'task-busy', message: msg }
+    }
     const pathSep = require('path').sep
     const folderPath = Array.isArray(folderArr) && folderArr.length > 0 ? folderArr.join(pathSep) : ''
     const ownerRoot = (libraryForPath(oldPath) || { path: setting.library }).path

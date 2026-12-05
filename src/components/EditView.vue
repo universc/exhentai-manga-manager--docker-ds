@@ -969,14 +969,31 @@ const removeFromSelected = (book) => {
 }
 
 // 翻译 / 超分:走 store 里同一套 runBookTask,与右键菜单完全同一条路径
+// ★ 2026-12:逐本调 runBookTask,它内部有互斥(同一本书已有任务时返回 false)。
+//   这里统计"被拦下几本",一次性告诉用户,而不是每本弹一条提示把人淹掉。
 const runTaskForSelected = (kind) => {
   if (!ensureSelection()) return
-  for (const book of selectedBookObjects.value) {
+  const list = selectedBookObjects.value
+  let started = 0
+  let skipped = 0
+  for (const book of list) {
     try {
-      appStore.runBookTask(book, kind)
+      if (appStore.runBookTask(book, kind)) started += 1
+      else skipped += 1
     } catch (e) {
       console.error(e)
+      skipped += 1
     }
+  }
+  const label = appStore.taskLabelOf(kind)
+  if (!started && skipped) {
+    // 一本都没启动:说明选中的全都在跑别的任务 —— 必须说清楚,不能让用户以为点了没反应
+    printMessage('warning', t('m.batchTaskAllSkipped', { task: label, n: skipped }))
+    return
+  }
+  if (skipped) {
+    printMessage('warning', t('m.batchTaskPartialSkipped', { task: label, started, skipped }))
+    return
   }
   printMessage('success', t('c.applied'))
 }
@@ -1639,20 +1656,37 @@ const selectFolderToMove = ref(null)
 
 const applyMoveFile = async () => {
   if (!ensureSelection()) return false
+  // 因「任务进行中」被主进程拒绝的书:收尾时统一提示一次,不逐本弹
+  const blocked = []
   try {
     updateTagsLoading.value = true
     for (const id of selectedBookIds.value) {
       const book = _.find(bookList.value, { id })
       if (!book) continue
       if (book.filepath) {
-        const newFilePath = await ipcRenderer.invoke('move-local-book', book.filepath, _.cloneDeep(selectFolderToMove.value))
+        const newFilePath = await ipcRenderer.invoke(
+          'move-local-book',
+          book.filepath,
+          _.cloneDeep(selectFolderToMove.value),
+          book.id
+        )
+        if (newFilePath && newFilePath.error === 'task-busy') {
+          // 任务在跑:跳过这本,记下来最后统一提示(逐本弹窗会刷屏)
+          blocked.push(book)
+          continue
+        }
         if (newFilePath) {
           book.filepath = newFilePath
           await saveBook(book)
         }
       }
     }
-    printMessage('success', t('c.moveSuccess'))
+    if (blocked.length) {
+      // 有书因任务在跑被跳过:必须说清楚,不能让用户以为全搬完了
+      printMessage('warning', t('m.moveBlockedByTaskSome', { n: blocked.length }))
+    } else {
+      printMessage('success', t('c.moveSuccess'))
+    }
     updateTagsLoading.value = false
     return true
   } catch (error) {

@@ -42,6 +42,10 @@ export async function runBookAiTask (appStore, book, kind, onProgress, opts = {}
   appStore.setBookTask(id, kind)
   if (!appStore.bookTaskProgress) appStore.bookTaskProgress = {}
   appStore.bookTaskProgress[id] = { done: 0, total: 0, kind }
+  // ★ 告诉主进程「这本书开始做任务了」:主进程据此拒绝一切移动请求
+  //   (任务拿的是绝对路径快照,文件一搬走,剩下的每一张都会失败)
+  const c0 = ipc()
+  try { if (c0) await c0.invoke('book-task-begin', { id, filepath: book.filepath }) } catch (e) { /* 老版本没这个通道就忽略 */ }
   try {
     const images = await listBookImages(book)
     const prog = appStore.bookTaskProgress[id]
@@ -87,5 +91,8 @@ export async function runBookAiTask (appStore, book, kind, onProgress, opts = {}
     appStore.clearBookTask(id)
     if (appStore.bookTaskProgress) delete appStore.bookTaskProgress[id]
     if (appStore.bookTaskAborted) delete appStore.bookTaskAborted[id]
+    // 任务收尾:解除主进程的「禁止移动」锁。放在 finally,中止/异常/正常结束都能解开
+    const c1 = ipc()
+    try { if (c1) await c1.invoke('book-task-end', { id }) } catch (e) { /* 忽略 */ }
   }
 }

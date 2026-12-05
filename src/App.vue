@@ -4345,7 +4345,16 @@ export default defineComponent({
           label: this.$t('m.colorizeBook'),
           onClick: () => { this.runBookTask(book, 'colorize') }
         },
-      ].filter(item => {
+      ].map(item => {
+        // ★ 2026-12:这本书已有任务在跑时,把「再启动一个任务」的项标成禁用,
+        //   让用户一眼看出为什么点不动(以前是能点,点了才发现被拦 —— 现在直接置灰)。
+        const taskRunning = !!(this.bookTasks && this.bookTasks[book.id])
+        const STARTERS = ['translateBook', 'upscaleBook', 'colorizeBook']
+        if (taskRunning && STARTERS.includes(item.id)) {
+          return { ...item, disabled: true, label: item.label + ' · ' + this.$t('m.taskBusyShort') }
+        }
+        return item
+      }).filter(item => {
         // ★只读账户:写操作一律不显示(点了服务端也会 403,不如不给看)。
         //   放在最前面,才能连 pause/resume/abort 这些「按任务状态判断」的项一起挡掉。
         if (this.viewerRole && viewerWriteIds.has(item.id)) return false
@@ -4409,8 +4418,16 @@ export default defineComponent({
         return
       }
       try {
-        const newFilePath = await ipcRenderer.invoke('move-local-book', this.moveFileTargetBook.filepath, _.cloneDeep(this.moveFileTargetFolder))
-        if (newFilePath) {
+        const newFilePath = await ipcRenderer.invoke(
+          'move-local-book',
+          this.moveFileTargetBook.filepath,
+          _.cloneDeep(this.moveFileTargetFolder),
+          this.moveFileTargetBook.id
+        )
+        if (newFilePath && newFilePath.error === 'task-busy') {
+          // 任务在跑:主进程拒绝了移动,把它的话原样转给用户(里面写了怎么办)
+          this.printMessage('warning', newFilePath.message || this.$t('m.moveBlockedByTask'))
+        } else if (newFilePath) {
           this.moveFileTargetBook.filepath = newFilePath
           await this.saveBook(this.moveFileTargetBook)
         }
