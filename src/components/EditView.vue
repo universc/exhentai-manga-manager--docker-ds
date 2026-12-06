@@ -145,18 +145,22 @@
                不需要参数的直接执行。 -->
         <div class="manage-sub-title">{{$t('m.selectedActions')}}</div>
         <div class="selected-action-grid">
-          <el-button size="small" type="primary" plain :disabled="addToCollectionDisabled" @click="openAddToCollectionPick">{{$t('m.addToCollection')}}</el-button>
-          <el-button size="small" type="primary" plain :disabled="newCollectionDisabled" @click="addCollectionWithSelected">{{$t('m.addCollection')}}</el-button>
-          <el-button size="small" type="primary" plain @click="statusDialogVisible = true">{{$t('m.changeStatus')}}</el-button>
-          <el-button size="small" type="primary" plain @click="moveDialogVisible = true">{{$t('m.moveFile')}}</el-button>
-          <el-button size="small" type="primary" plain @click="groupGetMetadata">{{$t('m.batchGetMetadata')}}</el-button>
-          <el-button size="small" type="primary" plain @click="groupReGetMetadata">{{$t('m.reGetMetadataShort')}}</el-button>
-          <el-button size="small" type="danger" plain @click="groupDeleteLocalBook">{{$t('m.deleteFile')}}</el-button>
-          <el-button size="small" type="primary" plain :disabled="!selectedHasHidden" @click="groupTriggerHiddenBook(false)">{{$t('m.showManga')}}</el-button>
-          <el-button size="small" type="primary" plain :disabled="selectedAllHidden" @click="groupTriggerHiddenBook(true)">{{$t('m.hideManga')}}</el-button>
-          <el-button size="small" type="primary" plain @click="groupRescanBook">{{$t('m.rescan')}}</el-button>
-          <el-button size="small" type="primary" plain @click="runTaskForSelected('translate')">{{$t('m.translateBook')}}</el-button>
-          <el-button size="small" type="primary" plain @click="runTaskForSelected('upscale')">{{$t('m.upscaleBook')}}</el-button>
+          <!-- ★ 2026-12 按用户指定重排。分组(每组内两列并排)依次是:
+               合集(加入/新增) → 元数据(获取/重新获取) → 显隐(显示/隐藏)
+               → 任务(翻译/超分) → 文件(重扫/移动/删除)
+               ⚠ 这里改用了专用的 m.sel* 词条,不再复用 m.addToCollection / m.deleteFile 等:
+                 那几个词条同时被右键菜单、详情页、设置页消费,直接改名会把别处一起改掉。 -->
+          <el-button size="small" type="primary" plain :disabled="addToCollectionDisabled" @click="openAddToCollectionPick">{{$t('m.selAddToCollection')}}</el-button>
+          <el-button size="small" type="primary" plain :disabled="newCollectionDisabled" @click="addCollectionWithSelected">{{$t('m.selAddCollection')}}</el-button>
+          <el-button size="small" type="primary" plain @click="groupGetMetadata">{{$t('m.selGetMetadata')}}</el-button>
+          <el-button size="small" type="primary" plain @click="groupReGetMetadata">{{$t('m.selReGetMetadata')}}</el-button>
+          <el-button size="small" type="primary" plain :disabled="!selectedHasHidden" @click="groupTriggerHiddenBook(false)">{{$t('m.selShowManga')}}</el-button>
+          <el-button size="small" type="primary" plain :disabled="selectedAllHidden" @click="groupTriggerHiddenBook(true)">{{$t('m.selHideManga')}}</el-button>
+          <el-button size="small" type="primary" plain @click="runTaskForSelected('translate')">{{$t('m.selTranslateBook')}}</el-button>
+          <el-button size="small" type="primary" plain @click="runTaskForSelected('upscale')">{{$t('m.selUpscaleBook')}}</el-button>
+          <el-button size="small" type="primary" plain @click="groupRescanBook">{{$t('m.selRescan')}}</el-button>
+          <el-button size="small" type="primary" plain @click="moveDialogVisible = true">{{$t('m.selMoveFile')}}</el-button>
+          <el-button size="small" type="danger" plain @click="groupDeleteLocalBook">{{$t('m.selDeleteFile')}}</el-button>
         </div>
         <!-- 增加标签:选类别 + 输入名称;同名标签必须指定所属集合以区分 -->
         <el-dialog v-model="addTagDialogVisible" :title="$t('m.addNewTag')" width="420px" append-to-body>
@@ -251,17 +255,18 @@
             <el-button size="small" type="primary" :disabled="!selectedBookObjects.length" @click="applyCategory">{{ $t('m.apply') }}</el-button>
           </div>
         </div>
-        <!-- 原来这里有一对「更改标签 / 更改类别」弹窗,现已改为上面的内联区块 -->
-        <!-- 更改元数据状态 -->
-        <el-dialog v-model="statusDialogVisible" :title="$t('m.changeStatus')" width="380px" align-center append-to-body>
-          <el-select v-model="statusSelected" :placeholder="$t('m.metadataStatus')" style="width: 100%">
+        <!-- ★ 2026-12:更改元数据状态从弹窗改成和「更改标签 / 更改类别」同款的内联区块
+             (用户要求:挪到「更改类别」下面,样式与它一致)。 -->
+        <div class="manage-sub-title">{{$t('m.changeStatus')}}</div>
+        <div class="manage-inline-block" ref="statusSectionRef">
+          <el-select v-model="statusSelected" :placeholder="$t('m.metadataStatus')" clearable style="width: 100%">
             <el-option v-for="status in statusOption" :value="status" :key="status" :label="status" />
           </el-select>
-          <template #footer>
-            <el-button size="small" @click="statusDialogVisible = false">{{ $t('m.cancel') }}</el-button>
-            <el-button size="small" type="primary" @click="applyStatusAndClose">{{ $t('m.apply') }}</el-button>
-          </template>
-        </el-dialog>
+          <div class="manage-inline-actions">
+            <el-button size="small" type="primary" :disabled="!selectedBookObjects.length || !statusSelected" @click="applyStatusInline">{{ $t('m.apply') }}</el-button>
+          </div>
+        </div>
+        <!-- 原来这里有一对「更改标签 / 更改类别」弹窗,现已改为上面的内联区块 -->
         <!-- 移动文件 -->
         <el-dialog v-model="moveDialogVisible" :title="$t('m.moveFile')" width="440px" align-center append-to-body>
           <el-cascader
@@ -715,13 +720,17 @@ const collectionPickDialogVisible = ref(false)
 const collectionPickMode = ref('select')
 // 13 个操作里需要参数的那几个,各自一个居中弹窗
 // (更改标签 / 更改类别已改为面板内联,不再有弹窗)
-const statusDialogVisible = ref(false)
 const moveDialogVisible = ref(false)
-// 内联的「更改标签 / 更改类别」区块:上面的按钮点了就滚到对应位置
+// 内联的「更改标签 / 更改类别 / 更改元数据状态」区块。
+// ★ 2026-12:更改元数据状态也从弹窗改成了内联区块,这里跟着补一条映射,
+//   否则将来有按钮要滚到它时会落到「类别」上(以前的三元写法只认 tag/其它)。
 const tagSectionRef = ref(null)
 const categorySectionRef = ref(null)
+const statusSectionRef = ref(null)
+const SCROLL_SECTION_REFS = { tag: tagSectionRef, category: categorySectionRef, status: statusSectionRef }
 const scrollToSection = (kind) => {
-  const el = (kind === 'tag' ? tagSectionRef.value : categorySectionRef.value)
+  const holder = SCROLL_SECTION_REFS[kind] || categorySectionRef
+  const el = holder.value
   if (!el) return
   if (el.scrollIntoView) el.scrollIntoView({ block: 'center', behavior: 'smooth' })
   // 顺带闪一下边框,让用户看清是哪一块
@@ -1529,9 +1538,8 @@ const applyFieldToSelection = async (field, value, failKey) => {
 const applyCategory = () => applyFieldToSelection('category', categorySelected.value, 'category')
 
 const applyStatus = () => applyFieldToSelection('status', statusSelected.value, 'status')
-const applyStatusAndClose = async () => {
-  if (await applyStatus()) statusDialogVisible.value = false
-}
+// 内联区块的「应用」:与「更改类别」同款 —— 就地点一下即生效,不关任何弹窗
+const applyStatusInline = async () => { await applyStatus() }
 
 const groupGetMetadata = async () => {
   if (!ensureSelection()) return
