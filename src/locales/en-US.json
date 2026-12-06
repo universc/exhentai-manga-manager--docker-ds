@@ -340,6 +340,7 @@
     "selRescan": "Rescan",
     "selMoveFile": "Move file",
     "selChangeStatus": "Change metadata status",
+    "selResetMetadata": "Clear metadata",
     "selDeleteFile": "Delete file",
     "addToCollection": "Add to collection",
     "addMangaToCollection": "Add manga",

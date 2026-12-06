@@ -340,6 +340,7 @@
     "selRescan": "重新掃描",
     "selMoveFile": "移動檔案",
     "selChangeStatus": "更改中繼資料狀態",
+    "selResetMetadata": "清空元資料",
     "selDeleteFile": "刪除檔案",
     "addToCollection": "加入合集",
     "addMangaToCollection": "新增漫畫",

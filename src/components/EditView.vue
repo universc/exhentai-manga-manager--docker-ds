@@ -160,6 +160,7 @@
           <el-button size="small" type="primary" plain @click="runTaskForSelected('upscale')">{{$t('m.selUpscaleBook')}}</el-button>
           <el-button size="small" type="primary" plain @click="groupRescanBook">{{$t('m.selRescan')}}</el-button>
           <el-button size="small" type="primary" plain @click="moveDialogVisible = true">{{$t('m.selMoveFile')}}</el-button>
+          <el-button size="small" type="warning" plain :disabled="!selectedBookObjects.length" @click="groupResetMetadata">{{$t('m.selResetMetadata')}}</el-button>
           <el-button size="small" type="danger" plain @click="groupDeleteLocalBook">{{$t('m.selDeleteFile')}}</el-button>
         </div>
         <!-- 增加标签:选类别 + 输入名称;同名标签必须指定所属集合以区分 -->
@@ -1580,6 +1581,45 @@ const groupReGetMetadata = async () => {
       updateTagsLoading.value = false
     }
   })
+}
+
+// 批量「清空元数据」:把选中每一本的标题/标签/分类/评分等清掉,回到「未打标签」状态。
+// ★ 2026-12 新增(用户要求:放在「删除文件」旁边)。
+//   与重置元数据的区别:只清库里的元数据,文件一个字都不动 —— 所以用 warning 色而不是 danger。
+//   实现复用 store 里单本的 resetMetadata(右键菜单/详情页用的同一个),保证口径一致。
+const groupResetMetadata = async () => {
+  if (!ensureSelection()) return
+  const books = _.compact(selectedBookIds.value.map(id => _.find(bookList.value, { id })))
+  if (!books.length) return
+  try {
+    await ElMessageBox.confirm(
+      t('c.collectionResetConfirm', { n: books.length }),
+      t('m.selResetMetadata'),
+      { type: 'warning', confirmButtonText: t('m.apply'), cancelButtonText: t('c.cancel') }
+    )
+  } catch (e) { return }   // 用户取消
+  updateTagsLoading.value = true
+  let done = 0
+  const failed = []
+  for (const book of books) {
+    try {
+      await appStore.resetMetadata(book)
+      done += 1
+    } catch (e) {
+      // 单本失败不阻塞其它本,但要收集起来告诉用户是哪一本
+      failed.push({ title: getDisplayTitle(book) || book.id, error: String((e && e.message) || e) })
+    }
+  }
+  updateTagsLoading.value = false
+  if (!failed.length) {
+    printMessage('success', t('c.applied'))
+    return
+  }
+  const first = failed[0]
+  const detail = failed.length === 1
+    ? t('c.applyErrorDetail', { title: first.title, error: first.error })
+    : t('c.applyErrorDetailMulti', { n: failed.length, title: first.title, error: first.error })
+  printMessage(done ? 'warning' : 'error', detail)
 }
 
 const groupDeleteLocalBook = () => {
