@@ -61,6 +61,11 @@ FROM base AS deps
 
 # 国内镜像加速:npm registry + sharp 的 libvips / 预编译二进制 与 sqlite3 预编译二进制走 npmmirror
 # (GitHub releases 直连在国内网络经常超时,导致 npm ci 失败;electron 二进制下载同理)
+# ★ 强制 IPv4 优先:NAS 的 IPv6 出口到 registry.npmmirror.com 不通,
+#   DNS 却优先返回 AAAA 记录,npm 走 IPv6 连接会 ETIMEDOUT 卡 8 分钟再失败
+#   (2026-12-08 实测:curl -4 = 200 / 1.1s,curl -6 = 000 / 15s 超时)。
+#   NODE_OPTIONS 只作用于本 stage 的 npm,不进运行镜像。
+ENV NODE_OPTIONS=--dns-result-order=ipv4first
 ENV npm_config_registry=https://registry.npmmirror.com \
     npm_config_sharp_libvips_binary_host=https://npmmirror.com/mirrors/sharp-libvips \
     SHARP_LIBVIPS_BINARY_HOST=https://npmmirror.com/mirrors/sharp-libvips \
