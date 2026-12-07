@@ -137,14 +137,19 @@ COPY package.json package-lock.json ./
 # 前端构建只需要 JS/CSS 产物,不需要 sharp/sqlite3 等原生模块的二进制,
 # 用 --ignore-scripts 跳过 install 脚本,避免 GitHub 下载超时导致构建失败
 # ★ 同样从 npm ci 换成 npm install + 重试(原因见 deps 阶段的注释:npm ci 冷启动必崩)
+# ★ 必须显式 --include=dev:本阶段要跑 vite build,而 vite 在 devDependencies 里。
+#   npm ci 时代不需要这个(ci 严格按 lock 装全部),但换成 npm install 后行为不同 ——
+#   只要 NODE_ENV=production 或 npm 配置里有 production,install 就会省掉 dev 依赖,
+#   于是报 "sh: 1: vite: not found"(exit 127)。显式写出来最稳,末尾再验一次 .bin/vite。
 RUN set -eux; \
     for i in 1 2 3; do \
-      npm install --ignore-scripts --no-audit --no-fund --prefer-offline && break; \
+      NODE_ENV=development npm install --include=dev --ignore-scripts \
+        --no-audit --no-fund --prefer-offline && break; \
       echo "npm install 第 $i 次失败,重试..."; \
       sleep 5; \
       [ "$i" = "3" ] && exit 1; \
     done; \
-    test -d /app/node_modules
+    test -x /app/node_modules/.bin/vite
 
 # secret_key.json 被 Setting.vue 构建期引用(gh_token),必须进入构建上下文
 COPY index.html vite.config.mjs secret_key.json ./
