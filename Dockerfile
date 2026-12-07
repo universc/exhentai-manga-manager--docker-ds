@@ -7,8 +7,52 @@
 #       无法拉取 dockerfile 前端时导致构建失败(本文件均为标准语法)。
 # ============================================================
 
+# ============================================================
+# Stage 0: 系统依赖基础层(★ 只下载一次,之后永远命中缓存)
+#
+# 为什么单独抽一层(用户要求「把需要的先下载好,以后不需要再下载」):
+#   这些包是**系统级原生依赖**,只能由 apt 从 Debian 源拉:
+#     p7zip-full           解压 rar/7z/cb7/cbr —— 漫画压缩包/封面/删页必需
+#     libvulkan1           Vulkan 运行时 —— 本地超分模型(Real-ESRGAN/waifu2x)必需
+#     mesa-vulkan-drivers  CPU 软件渲染的 Vulkan 驱动 —— NAS 无独显时靠它
+#     libgomp1             OpenMP 运行时 —— ncnn 多线程
+#     python3 make g++     sqlite3 预编译二进制下载失败时的编译兜底
+#   以前它们分散在 deps 和 runtime 两个阶段各装一次,而且每次改代码都会重跑
+#   —— 实测冷启动要下 62.5MB、慢的时候 3~5 分钟。
+#
+#   现在:统一提到 base 层。这一层只依赖下面两个 RUN,**与源码完全无关**,
+#   所以只要 Dockerfile 这段不改,以后任何代码改动都不会触发 apt。
+#   即使 docker builder prune 清了 build cache,镜像层仍在,用 --cache-from 可复用。
+#
+#   ★ 同时换成国内 apt 源:初次下载从 48KB/s 提升到几 MB/s(实测 deb.debian.org
+#     在容器 host 网络下异常慢)。换源只影响这一层,命中缓存后不再生效。
+# ============================================================
+FROM node:18-bookworm-slim AS base
+
+# 换国内 apt 源(阿里云)。bookworm 用新的 deb822 格式(.sources),
+# 老式的 sources.list 在 slim 镜像里可能不存在,所以两处都改、改不动的忽略。
+RUN set -eux; \
+    if [ -f /etc/apt/sources.list.d/debian.sources ]; then \
+      sed -i 's|deb.debian.org|mirrors.aliyun.com|g; s|security.debian.org|mirrors.aliyun.com|g' /etc/apt/sources.list.d/debian.sources; \
+    fi; \
+    if [ -f /etc/apt/sources.list ]; then \
+      sed -i 's|deb.debian.org|mirrors.aliyun.com|g; s|security.debian.org|mirrors.aliyun.com|g' /etc/apt/sources.list; \
+    fi; \
+    cat /etc/apt/sources.list.d/debian.sources 2>/dev/null || true
+
+# 一次性装齐所有系统依赖(运行时 + 编译工具链)。
+# --no-install-recommends 减小体积;装完立刻清 apt 列表,不让索引留在镜像里。
+RUN set -eux; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends \
+      p7zip-full libvulkan1 mesa-vulkan-drivers libgomp1 \
+      python3 make g++; \
+    rm -rf /var/lib/apt/lists/*; \
+    dpkg -s p7zip-full libvulkan1 mesa-vulkan-drivers libgomp1 > /dev/null; \
+    7z i > /dev/null 2>&1 || echo "警告:7z 自检未通过"
+
 # ---------- Stage 1: 安装运行时依赖 ----------
-FROM node:18-bookworm-slim AS deps
+FROM base AS deps
 
 # 国内镜像加速:npm registry + sharp 的 libvips / 预编译二进制 与 sqlite3 预编译二进制走 npmmirror
 # (GitHub releases 直连在国内网络经常超时,导致 npm ci 失败;electron 二进制下载同理)
@@ -20,10 +64,7 @@ ENV npm_config_registry=https://registry.npmmirror.com \
     ELECTRON_MIRROR=https://npmmirror.com/mirrors/electron/ \
     ELECTRON_CUSTOM_DIR="{{ version }}"
 
-# sqlite3 需要编译工具链,作为其预编译二进制下载失败时的兜底
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends python3 make g++ \
-    && rm -rf /var/lib/apt/lists/*
+# 编译工具链(python3/make/g++)已由 base 层装好,这里不再重复 apt。
 
 WORKDIR /app
 
@@ -71,7 +112,8 @@ RUN set -eux; \
     rm -rf /tmp/electron-install
 
 # ---------- Stage 2: 构建前端 ----------
-FROM node:18-bookworm-slim AS build
+# ★ 同样基于 base:系统依赖已在该层装好,这里不再碰 apt
+FROM base AS build
 
 # 同样走 npmmirror(本阶段 npm ci 也会安装 sharp 等依赖)
 # ★ registry 必须显式指定:以前只有 deps 阶段设了 npm_config_registry,
@@ -111,16 +153,9 @@ COPY public ./public
 RUN npm run build
 
 # ---------- Stage 3: 运行镜像 ----------
-FROM node:18-bookworm-slim AS runtime
-
-# 7z:rar / 7z / cb7 / cbr 等压缩包的解压、封面生成、删页功能必需
-# (Linux 下 fileLoader/archive.js 改用系统 PATH 中的 7z)
-# libvulkan1 + mesa-vulkan-drivers:本地超分模型(Real-ESRGAN / waifu2x 的 ncnn-vulkan 版)
-# 需要 Vulkan 运行时;NAS 容器没有 GPU 时用 mesa 自带的 lavapipe 做 CPU 软件渲染
-# libgomp1 是 ncnn 的 OpenMP 运行时依赖
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends p7zip-full libvulkan1 mesa-vulkan-drivers libgomp1 \
-    && rm -rf /var/lib/apt/lists/*
+# ★ 基于 base:7z / libvulkan1 / mesa-vulkan-drivers / libgomp1 已在该层装好,
+#   运行镜像直接继承,不再第二次 apt(以前 deps 与 runtime 各装一遍,白下载两次)。
+FROM base AS runtime
 
 WORKDIR /app
 
