@@ -1,5 +1,5 @@
-# 二进制文�?禁止行尾转换(CRLF<->LF 转换会破�?png/ico/exe 等文�?
-# 曾导�?public/icon.ico 少一个字节、NSIS 打包�?unable to read icon)
+# Binary files: never convert line endings (CRLF<->LF breaks png/ico/exe).
+# It once shipped public/icon.ico one byte short and NSIS failed with "unable to read icon".
 *.png binary
 *.ico binary
 *.jpg binary
@@ -22,5 +22,7 @@
 *.rar binary
 *.deb binary
 
-# shell 脚本必须保持 LF:容器�?/bin/sh 执行�?CRLF 的脚本会直接
-# "exec /entrypoint.sh: no such file or directory"(实测 v1.18.3 构建踩过)�?# 这条同时管住 git checkout(core.autocrlf=true �?Windows 工作�?�?*.sh text eol=lf
+# shell scripts must stay LF: /bin/sh in the container fails on CRLF-encoded scripts with
+# "exec /entrypoint.sh: no such file or directory" (hit while building v1.18.3).
+# This rule also covers git checkout on Windows worktrees (core.autocrlf=true).
+*.sh text eol=lf
