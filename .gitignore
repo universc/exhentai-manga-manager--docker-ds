@@ -8,7 +8,7 @@ pnpm-debug.log*
 lerna-debug.log*
 
 node_modules
-dist
+# dist 必须入库:NAS 与 GitHub Actions 都直接 COPY 预构建产物,不在容器里跑 vite build
 dist-ssr
 out
 *.local

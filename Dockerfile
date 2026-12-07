@@ -116,51 +116,38 @@ RUN set -eux; \
     cp -an /tmp/electron-install/node_modules/. /app/node_modules/; \
     rm -rf /tmp/electron-install
 
-# ---------- Stage 2: 构建前端 ----------
-# ★ 同样基于 base:系统依赖已在该层装好,这里不再碰 apt
+# ---------- Stage 2: 前端产物 ----------
+# ★★ 2026-12 重大调整:不再在容器里跑 npm install + vite build ★★
+#
+# 为什么:NAS 上 npm install(devDependencies 约 2GB 依赖树)必然崩溃 ——
+#   npm error Exit handler never called!  (npm 10.8.2 / Node 18 的已知缺陷)
+#   实测连跑 3 次重试、每次 1275 秒后都挂,把整个构建拖到 21 分钟仍失败。
+#   而 deps 阶段(--omit=dev)虽能过,但 build 阶段的 dev 依赖过不去。
+#
+# 现在:前端产物在**开发机**上预先构建好(dist/ 已提交进仓库),
+#   容器里只做 COPY —— 秒级完成,且完全可复现。
+#
+#   构建 dist 的时机:改完 src/ 后,在开发机执行 npm run build,然后提交 dist/。
+#   dist/ 已从 .gitignore 移除(必须入库),否则 CI 的 actions/checkout 拿不到它;
+#
+#   校验:dist/ 不存在时构建直接失败,不再回落到容器内 npm install + vite build,
+#   那条路在 NAS 内存下必挂。
 FROM base AS build
 
-# 同样走 npmmirror(本阶段 npm ci 也会安装 sharp 等依赖)
-# ★ registry 必须显式指定:以前只有 deps 阶段设了 npm_config_registry,
-#   本阶段漏了 —— 于是 npm ci 直连 registry.npmjs.org,在 NAS 上跑了 79 分钟后
-#   被 ECONNRESET 打断,构建整体失败(实测 build-1183.log)。
-#   加上这一条后本阶段与 deps 阶段同速(约 1 分钟)。
-ENV npm_config_registry=https://registry.npmmirror.com \
-    npm_config_sharp_libvips_binary_host=https://npmmirror.com/mirrors/sharp-libvips \
-    SHARP_LIBVIPS_BINARY_HOST=https://npmmirror.com/mirrors/sharp-libvips \
-    npm_config_sharp_binary_host=https://registry.npmmirror.com/-/binary/sharp \
-    npm_config_sqlite3_binary_host_mirror=https://npmmirror.com/mirrors/sqlite3 \
-    npm_config_fetch_retries=5 \
-    npm_config_fetch_retry_maxtimeout=120000
+# 从构建上下文拷贝预构建产物。
+# ⚠ .dockerignore 里原本排除了 dist —— 那条规则是为"容器内重新构建"服务的,
+#   现在 dist 是输入而非输出,必须在 .dockerignore 里放开(见该文件注释)。
+COPY dist /app/dist
 
-# vite 构建不需要 electron 二进制,跳过下载加速构建
-ENV ELECTRON_SKIP_BINARY_DOWNLOAD=1
-
-WORKDIR /app
-
-COPY package.json package-lock.json ./
-# 前端构建只需要 JS/CSS 产物,不需要 sharp/sqlite3 等原生模块的二进制,
-# 用 --ignore-scripts 跳过 install 脚本,避免 GitHub 下载超时导致构建失败
-# ★ 同样从 npm ci 换成 npm install + 重试(原因见 deps 阶段的注释:npm ci 冷启动必崩)
-# ★ 必须显式 --include=dev:本阶段要跑 vite build,而 vite 在 devDependencies 里。
-#   npm ci 时代不需要这个(ci 严格按 lock 装全部),但换成 npm install 后行为不同 ——
-#   只要 NODE_ENV=production 或 npm 配置里有 production,install 就会省掉 dev 依赖,
-#   于是报 "sh: 1: vite: not found"(exit 127)。显式写出来最稳,末尾再验一次 .bin/vite。
+# 校验:预构建 dist 必须在位
 RUN set -eux; \
-    for i in 1 2 3; do \
-      NODE_ENV=development npm install --include=dev --ignore-scripts \
-        --no-audit --no-fund --prefer-offline && break; \
-      echo "npm install 第 $i 次失败,重试..."; \
-      sleep 5; \
-      [ "$i" = "3" ] && exit 1; \
-    done; \
-    test -x /app/node_modules/.bin/vite
+    if [ ! -f /app/dist/index.html ]; then \
+      echo "!! dist/ 不存在,构建中止:先在开发机 npm run build 并提交 dist/"; \
+      exit 1; \
+    fi; \
+    echo "使用预构建 dist:"; \
+    ls -la /app/dist | head -5
 
-# secret_key.json 被 Setting.vue 构建期引用(gh_token),必须进入构建上下文
-COPY index.html vite.config.mjs secret_key.json ./
-COPY src ./src
-COPY public ./public
-RUN npm run build
 
 # ---------- Stage 3: 运行镜像 ----------
 # ★ 基于 base:7z / libvulkan1 / mesa-vulkan-drivers / libgomp1 已在该层装好,
