@@ -29,25 +29,30 @@
 # ============================================================
 FROM node:18-bookworm-slim AS base
 
-# 换国内 apt 源(阿里云)。bookworm 用新的 deb822 格式(.sources),
-# 老式的 sources.list 在 slim 镜像里可能不存在,所以两处都改、改不动的忽略。
-RUN set -eux; \
-    if [ -f /etc/apt/sources.list.d/debian.sources ]; then \
-      sed -i 's|deb.debian.org|mirrors.aliyun.com|g; s|security.debian.org|mirrors.aliyun.com|g' /etc/apt/sources.list.d/debian.sources; \
-    fi; \
-    if [ -f /etc/apt/sources.list ]; then \
-      sed -i 's|deb.debian.org|mirrors.aliyun.com|g; s|security.debian.org|mirrors.aliyun.com|g' /etc/apt/sources.list; \
-    fi; \
-    cat /etc/apt/sources.list.d/debian.sources 2>/dev/null || true
+# ★★ 完全离线安装(用户要求:把要下载的都放进项目,换设备也能直接打包)★★
+#
+# 做法:docker/debs/ 里存好**全部 .deb(含传递依赖)**,构建时只 COPY + dpkg -i,
+#       全程不调用 apt-get update / install,也就不访问任何网络。
+#
+# 为什么不是 apt-get install:那需要 apt 索引 + 联网。离线包把这两件事都绕开了。
+#
+# debs 清单怎么来的(一次性,换设备不用再做):
+#   docker run --rm -v $PWD/docker/debs:/out node:18-bookworm-slim sh -c '
+#     apt-get update -qq &&
+#     apt-get install -y --no-install-recommends --download-only \
+#       -o Dir::Cache::archives=/out/archives \
+#       p7zip-full libvulkan1 mesa-vulkan-drivers libgomp1 python3 make g++ &&
+#     mv /out/archives/*.deb /out/'
+#   (必须用 --download-only + Dir::Cache::archives,才会把传递依赖一起下;
+#    直接用 apt-get download 只下显式列出的包,依赖会漏 → dpkg -i 失败)
+COPY docker/debs/ /tmp/debs/
 
-# 一次性装齐所有系统依赖(运行时 + 编译工具链)。
-# --no-install-recommends 减小体积;装完立刻清 apt 列表,不让索引留在镜像里。
+# dpkg -i 按依赖顺序不重要(它会自己排),但**未配置**的包需要 --force-depends 兜
+# 一轮:先全部装,漏的再补一次。最后 dpkg --configure -a 收尾。
 RUN set -eux; \
-    apt-get update; \
-    apt-get install -y --no-install-recommends \
-      p7zip-full libvulkan1 mesa-vulkan-drivers libgomp1 \
-      python3 make g++; \
-    rm -rf /var/lib/apt/lists/*; \
+    dpkg -i --force-depends /tmp/debs/*.deb || true; \
+    dpkg --configure -a || true; \
+    rm -rf /tmp/debs /var/lib/apt/lists/*; \
     dpkg -s p7zip-full libvulkan1 mesa-vulkan-drivers libgomp1 > /dev/null; \
     7z i > /dev/null 2>&1 || echo "警告:7z 自检未通过"
 

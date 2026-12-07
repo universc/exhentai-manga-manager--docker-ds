@@ -1,5 +1,5 @@
-# 二进制文件:禁止行尾转换(CRLF<->LF 转换会破坏 png/ico/exe 等文件,
-# 曾导致 public/icon.ico 少一个字节、NSIS 打包报 unable to read icon)
+# 二进制文�?禁止行尾转换(CRLF<->LF 转换会破�?png/ico/exe 等文�?
+# 曾导�?public/icon.ico 少一个字节、NSIS 打包�?unable to read icon)
 *.png binary
 *.ico binary
 *.jpg binary
@@ -20,8 +20,7 @@
 *.pdf binary
 *.7z binary
 *.rar binary
+*.deb binary
 
-# shell 脚本必须保持 LF:容器里 /bin/sh 执行带 CRLF 的脚本会直接
-# "exec /entrypoint.sh: no such file or directory"(实测 v1.18.3 构建踩过)。
-# 这条同时管住 git checkout(core.autocrlf=true 的 Windows 工作区)。
-*.sh text eol=lf
+# shell 脚本必须保持 LF:容器�?/bin/sh 执行�?CRLF 的脚本会直接
+# "exec /entrypoint.sh: no such file or directory"(实测 v1.18.3 构建踩过)�?# 这条同时管住 git checkout(core.autocrlf=true �?Windows 工作�?�?*.sh text eol=lf
