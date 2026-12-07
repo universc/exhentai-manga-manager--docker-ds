@@ -39,13 +39,36 @@ COPY package.json package-lock.json ./
 # 实测白进镜像约 830MB(@tensorflow 281MB / @vicons 129MB / app-builder-bin 121MB /
 # element-plus 47MB / typescript 30MB …),镜像从 ~570MB 涨到 1.41GB。
 # 正确做法:在临时目录里单独装这一个包,再把缺少的包合并进 /app/node_modules。
-RUN npm ci --omit=dev \
-    && mkdir -p /tmp/electron-install \
-    && cd /tmp/electron-install \
-    && npm init -y >/dev/null 2>&1 \
-    && ELECTRON_SKIP_BINARY_DOWNLOAD=1 npm install --no-save --no-package-lock electron@26.2.3 \
-    && cp -an /tmp/electron-install/node_modules/. /app/node_modules/ \
-    && rm -rf /tmp/electron-install
+# ★ 2026-12:把 npm ci 换成 npm install + 重试。
+#   根因:npm ci 在 Node 18 + npm 10.8.2 上**冷启动必崩**(实测稳定复现):
+#     npm error Exit handler never called!
+#     npm error This is an error with npm itself.
+#   跑了 474 秒后 exec 层直接失败。以前没暴露是因为 build cache 命中了 deps 层(实测 DONE 10.9s),
+#   一旦 cache 被 prune(释放磁盘)就是必失败。
+#   换成 npm install:走同一份 package-lock(有 lock 时行为与 ci 等价),但走的是另一条
+#   代码路径,不触发那个 exit-handler 缺陷;外加 3 次重试兜住偶发网络抖动。
+RUN set -eux; \
+    for i in 1 2 3; do \
+      npm install --omit=dev --no-audit --no-fund --prefer-offline && break; \
+      echo "npm install 第 $i 次失败,重试..."; \
+      sleep 5; \
+      [ "$i" = "3" ] && exit 1; \
+    done; \
+    test -d /app/node_modules
+
+# electron 的 JS 包本体单独装(见上方注释,不能直接 npm install electron 到主目录)
+RUN set -eux; \
+    mkdir -p /tmp/electron-install; \
+    cd /tmp/electron-install; \
+    npm init -y >/dev/null 2>&1; \
+    for i in 1 2 3; do \
+      ELECTRON_SKIP_BINARY_DOWNLOAD=1 npm install --no-save --no-package-lock electron@26.2.3 && break; \
+      echo "electron install 第 $i 次失败,重试..."; \
+      sleep 5; \
+      [ "$i" = "3" ] && exit 1; \
+    done; \
+    cp -an /tmp/electron-install/node_modules/. /app/node_modules/; \
+    rm -rf /tmp/electron-install
 
 # ---------- Stage 2: 构建前端 ----------
 FROM node:18-bookworm-slim AS build
@@ -71,7 +94,15 @@ WORKDIR /app
 COPY package.json package-lock.json ./
 # 前端构建只需要 JS/CSS 产物,不需要 sharp/sqlite3 等原生模块的二进制,
 # 用 --ignore-scripts 跳过 install 脚本,避免 GitHub 下载超时导致构建失败
-RUN npm ci --ignore-scripts
+# ★ 同样从 npm ci 换成 npm install + 重试(原因见 deps 阶段的注释:npm ci 冷启动必崩)
+RUN set -eux; \
+    for i in 1 2 3; do \
+      npm install --ignore-scripts --no-audit --no-fund --prefer-offline && break; \
+      echo "npm install 第 $i 次失败,重试..."; \
+      sleep 5; \
+      [ "$i" = "3" ] && exit 1; \
+    done; \
+    test -d /app/node_modules
 
 # secret_key.json 被 Setting.vue 构建期引用(gh_token),必须进入构建上下文
 COPY index.html vite.config.mjs secret_key.json ./
