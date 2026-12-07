@@ -337,10 +337,63 @@ const parseRow = (row, host) => {
   }
 }
 
-// 解析列表页。返回 { items, nextUrl, totalText, error }
+// 「後頁」链接的各种写法。站点在不同深度/不同模板下不统一,只认一种就会在某一页突然断掉:
+//   <span class="next"><a href="…">後頁</a></span>   ← 分类页最常见
+//   <a class="next" href="…">                          ← 深页/精简模板
+//   <a href="…">下一頁</a> / <a>»</a>                  ← 只剩文案时
+const NEXT_LINK_SELECTOR = '.paginator span.next a[href], .paginator a.next[href], .paginator a[rel="next"][href]'
+const NEXT_LINK_TEXT_RE = /^(後頁|后页|下一頁|下一页|next|›|»|>)$/i
+
+// 从分页器里找「页码 = 当前页 + 1」那一条。
+// ⚠ 站点有两种分页地址,必须都认:
+//   · 搜索页  /search/?q=…&p=3                      → 查询串写法
+//   · 分类页  /albums-index-cate-37-page-3.html      → **路径写法**
+//   以前只认 ?p=N —— 这条兜底对分类页完全无效(等于死代码),
+//   于是「後頁」链接只要在某一页没解析出来,列表就直接判到底(底部「没有更多了」)。
+const pickNextPageHref = (pager, thisPage) => {
+  if (!pager) return ''
+  const links = [...pager.querySelectorAll('a[href]')]
+  const usable = (a) => {
+    const href = (a.getAttribute('href') || '').trim()
+    return href && href !== '#' && !/^javascript:/i.test(href) ? href : ''
+  }
+  const byText = links.find(a => NEXT_LINK_TEXT_RE.test((a.textContent || '').trim()))
+  if (byText && usable(byText)) return usable(byText)
+  for (const a of links) {
+    const href = usable(a)
+    if (!href) continue
+    const qm = /[?&]p=(\d+)/.exec(href)
+    const pm = /-page-(\d+)(?:[-.?#]|$)/i.exec(href)
+    const n = qm ? Number(qm[1]) : (pm ? Number(pm[1]) : null)
+    if (n !== null && n === thisPage + 1) return href
+  }
+  return ''
+}
+
+// 站点自己的分页地址长这样(按当前页推下一页):
+//   /albums-index-cate-37-page-3.html   → …-page-4.html
+//   /users-users_fav-page-3-c-0.html    → …-page-4-c-0.html
+//   /search/?q=…&p=3                    → p=4
+// 认不出来一律返回 ''(不瞎拼地址,免得拼出 404 后还要区分「假的到底」)。
+export const wnacgGuessNextPageUrl = (url, thisPage) => {
+  const u = String(url || '')
+  const page = Number(thisPage) || 0
+  if (!u || page < 1) return ''
+  const next = page + 1
+  if (/[?&]p=\d+/.test(u)) return u.replace(/([?&])p=\d+/, '$1p=' + next)
+  if (/-page-\d+/.test(u)) return u.replace(/-page-\d+/, '-page-' + next)
+  // 版块/分类首页:albums-index-cate-37.html → albums-index-cate-37-page-2.html
+  if (/\/albums-index-[a-z0-9_-]+\.html/i.test(u)) {
+    return u.replace(/\/(albums-index-[a-z0-9_-]+)\.html/i, '/$1-page-' + next + '.html')
+  }
+  return ''
+}
+
+// 解析列表页。返回 { items, nextUrl, thisPage, totalText, error }
 //   error: '' | 'empty' | 'noList'
+//   thisPage:页面自己标的当前页码(推下一页地址时要用)
 export const parseWnacgList = (html, host = WNACG_DEFAULT_HOST) => {
-  const out = { items: [], nextUrl: '', totalText: '', error: '' }
+  const out = { items: [], nextUrl: '', thisPage: 0, totalText: '', error: '' }
   if (!html || typeof html !== 'string') { out.error = 'empty'; return out }
   let doc
   try {
@@ -357,22 +410,16 @@ export const parseWnacgList = (html, host = WNACG_DEFAULT_HOST) => {
     seen.add(item.id)
     out.items.push(item)
   }
-  // 翻页:优先「後頁」链接;搜索页没有「後頁」,只有 1/2/3… 的数字链接 ——
+  // 翻页:优先「後頁」链接(多种写法都认);搜索页没有「後頁」,只有 1/2/3… 的数字链接 ——
   // 取「页码 = 当前页 + 1」那一条(它的地址里带一次性令牌,必须原样用)。
   const pager = doc.querySelector('.paginator')
   const thisPageEl = doc.querySelector('.paginator .thispage')
   const thisPage = Number((thisPageEl ? thisPageEl.textContent : '').trim()) || 1
+  out.thisPage = thisPage
   let nextHref = ''
-  const nextSpan = doc.querySelector('.paginator span.next a[href]')
-  if (nextSpan) {
-    nextHref = nextSpan.getAttribute('href') || ''
-  } else if (pager) {
-    for (const a of pager.querySelectorAll('a[href]')) {
-      const href = a.getAttribute('href') || ''
-      const m = /[?&]p=(\d+)/.exec(href)
-      if (m && Number(m[1]) === thisPage + 1) { nextHref = href; break }
-    }
-  }
+  const nextEl = doc.querySelector(NEXT_LINK_SELECTOR)
+  if (nextEl) nextHref = (nextEl.getAttribute('href') || '').trim()
+  if (!nextHref) nextHref = pickNextPageHref(pager, thisPage)
   if (nextHref) out.nextUrl = absUrl(nextHref, host)
   const result = doc.querySelector('#bodywrap .result, .bread ~ #bodywrap .result')
   out.totalText = result ? (result.textContent || '').trim().slice(0, 80) : ''
@@ -568,7 +615,7 @@ export const wnacgIsDeletedPage = (html) => /您要訪問的漫畫不存在|您�
 // 行结构与列表页不同(站点用 .asTB:左边封面、右边标题 + 收藏夹名 + 加入时间),
 // 所以单独解析;万一站点改回卡片网格,回落到 parseWnacgList 也能用。
 export const parseWnacgShelf = (html, host = WNACG_DEFAULT_HOST) => {
-  const out = { items: [], nextUrl: '', error: '', needLogin: false }
+  const out = { items: [], nextUrl: '', thisPage: 0, error: '', needLogin: false }
   if (!html || typeof html !== 'string') { out.error = 'empty'; return out }
   let doc
   try {
@@ -644,11 +691,14 @@ export const parseWnacgShelf = (html, host = WNACG_DEFAULT_HOST) => {
 
   // 翻页:优先「後頁」;没有就按「当前页 + 1」找数字页(地址里带 c-0,必须原样用)
   if (!out.nextUrl) {
-    const nextEl = doc.querySelector('.paginator span.next a[href]')
-    let nextHref = nextEl ? (nextEl.getAttribute('href') || '') : ''
+    const pager = doc.querySelector('.paginator')
+    const nextEl = doc.querySelector(NEXT_LINK_SELECTOR)
+    let nextHref = nextEl ? (nextEl.getAttribute('href') || '').trim() : ''
+    const cur = doc.querySelector('.paginator .thispage')
+    const thisPage = Number((cur ? cur.textContent : '').trim()) || 1
+    out.thisPage = thisPage
+    if (!nextHref) nextHref = pickNextPageHref(pager, thisPage)
     if (!nextHref) {
-      const cur = doc.querySelector('.paginator .thispage')
-      const thisPage = Number((cur ? cur.textContent : '').trim()) || 1
       for (const a of doc.querySelectorAll('.paginator a[href]')) {
         const href = a.getAttribute('href') || ''
         const mm = /users-users_fav-page-(\d+)-/.exec(href)

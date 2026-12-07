@@ -759,7 +759,7 @@ import LibraryFolderPicker from './components/LibraryFolderPicker.vue'
 import { EH_ONLINE_ID, hasEhCookies, ehHost, ehListUrl, parseGalleryList, parseGalleryDetail, galleryToBook, ehImageSrc, EX_HOST, EH_HOST } from './ehOnline.js'
 import { prepareSprite } from './ehSprite.js'
 import { WNACG_ONLINE_ID, WNACG_SECTIONS, wnacgHost, wnacgSectionUrl, parseWnacgList, wnacgToBook, isWnacgUrl,
-  parseWnacgShelf, parseWnacgFavDialog, wnacgAidOf, findWnacgFavDel, extractWnacgAdSlot, wnacgImageSrc, WNACG_RANK_SECTIONS, WNACG_RANK_PERIODS, WNACG_CATE_BADGE, wnacgIsRankSection, extractWnacgFavClasses, wnacgHtmlLooksBroken, wnacgParentCategory, wnacgIsSeriesCategory, parseWnacgChapterCover, parseWnacgDetail } from './wnacgOnline.js'
+  parseWnacgShelf, parseWnacgFavDialog, wnacgAidOf, findWnacgFavDel, extractWnacgAdSlot, wnacgImageSrc, WNACG_RANK_SECTIONS, WNACG_RANK_PERIODS, WNACG_CATE_BADGE, wnacgIsRankSection, extractWnacgFavClasses, wnacgHtmlLooksBroken, wnacgParentCategory, wnacgIsSeriesCategory, parseWnacgChapterCover, parseWnacgDetail, wnacgGuessNextPageUrl } from './wnacgOnline.js'
 import { loadEhFilter, saveEhFilter, ehFilterActive as ehFilterIsActive, ehFilterMatch, ehFilterParams, normalizeEhFilter, overlayGlobalBlacklist, EH_FILTER_CATEGORIES } from './ehFilter.js'
 
 import { mapWritableState, mapActions } from 'pinia'
@@ -2836,6 +2836,8 @@ export default defineComponent({
       this.onlineHasMore = true
       this.wnacgPage = 0
       this.wnacgNextUrl = ''
+      this._wnacgGuessedUrl = ''
+      this._wnacgEmptyStreak = 0
       this.onlineQuery = ''
       this.manageView = false
       this.exitBookEditMode()
@@ -7385,6 +7387,8 @@ export default defineComponent({
       this.onlineHasMore = true
       this.wnacgPage = 0
       this.wnacgNextUrl = ''
+      this._wnacgGuessedUrl = ''
+      this._wnacgEmptyStreak = 0
       this.bookList = []
       this.displayBookList = []
       this.chunkDisplayBookList = []
@@ -7537,6 +7541,9 @@ export default defineComponent({
             query: this.onlineQuery || '',
             page: this.wnacgPage,
             nextUrl: this.wnacgNextUrl,
+            // 「下一页是按页码推出来的」也要存:恢复后若那一页是空的,要按「真到底」收尾,
+            // 不能当成抓取失败(否则会对着不存在的页码反复重试)
+            guessedUrl: this._wnacgGuessedUrl || '',
             hasMore: !!this.onlineHasMore,
             items: this.onlineItems.slice(-600),
             savedAt: Date.now()
@@ -7568,6 +7575,7 @@ export default defineComponent({
           this.onlineItems = c.items
           this.wnacgPage = Number(c.page) || 0
           this.wnacgNextUrl = String(c.nextUrl || '')
+          this._wnacgGuessedUrl = String(c.guessedUrl || '')
           this.onlineHasMore = c.hasMore !== false
           return true
         }
@@ -7801,7 +7809,8 @@ export default defineComponent({
       this.printMessage('error', msg)
       return msg
     },
-    // 取「下一批」紳士漫畫相册并追加。翻页地址来自上一页的「後頁」链接,不自己拼。
+    // 取「下一批」紳士漫畫相册并追加。翻页地址优先用上一页的「後頁」链接;
+    // 站点没给「後頁」时按当前页地址推一页(见 wnacgGuessNextPageUrl)。
     async appendWnacgPage () {
       if (!this.onlineHasMore) return 0
       // 代次令牌:换版块/重新加载会把 _wnacgGen +1;旧请求回来后直接丢弃,不污染新列表
@@ -7811,8 +7820,25 @@ export default defineComponent({
         ? wnacgSectionUrl(this.setting, this.wnacgSection, this.onlineQuery, this.wnacgRankPeriod)
         : this.wnacgNextUrl
       if (!url) { this.onlineHasMore = false; return 0 }
-      const html = await this.fetchWnacgHtml(url)
-      if ((this._wnacgGen || 0) !== gen) return 0
+      // 这一页是不是「按页码推出来的」:推出来的地址若回空页,说明确实没有下一页了,
+      // 不能当抓取失败(否则会对着一个不存在的页码无限重试)。
+      const guessed = !!this._wnacgGuessedUrl && String(this._wnacgGuessedUrl) === String(url)
+      // ★ 抓页面 + 解析,空页重试一次。
+      //   以前空页(限速壳页 / 一次性令牌过期 / 站点换模板)直接判「到底了」:
+      //   AI图集这类深分页版块一旦某一页回壳页,列表就永久停在那一页,底部显示「没有更多了」,
+      //   而且 onlineLoadFailed 还是 false —— 用户看到的是「真的没有了」,连重试入口都没有。
+      let html = null
+      let parsed = null
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        html = await this.fetchWnacgHtml(url)
+        if ((this._wnacgGen || 0) !== gen) return 0
+        if (!html) break
+        parsed = this.wnacgSection === 'shelf' ? parseWnacgShelf(html, host) : parseWnacgList(html, host)
+        // 未登录 / 有内容都算「拿到了结果」,不必再重试
+        if (parsed.needLogin || parsed.items.length) break
+        // 空页:等 400ms 再打一次(站点抖动/限速多半是一次性的)
+        if (!attempt) await new Promise(r => setTimeout(r, 400))
+      }
       // ★ 取列表页失败(网络/代理/站点抖动):以前直接静默 return,
       //   外层把 onlineHasMore 当成「到底了」→ 底部显示「没有更多了」,
       //   用户再怎么滚也加载不出新漫画,还以为真的没有了。
@@ -7822,7 +7848,6 @@ export default defineComponent({
         this.onlineHasMore = true   // 保持「还有更多」,才能重试
         return 0
       }
-      this.onlineLoadFailed = false
       // 账号的书架分类(我的书架下拉用):进绅士漫画后拉一次,加过分类会重拉
       if (!this._wnacgFavClassesFetched && String(this.setting.wnacgCookie || '')) {
         this._wnacgFavClassesFetched = true
@@ -7843,19 +7868,13 @@ export default defineComponent({
         }
       }
       // 我的书架是站点收藏夹:行结构不同,而且必须带 Cookie(未登录站点只回登录框)
-      let parsed
-      if (this.wnacgSection === 'shelf') {
-        parsed = parseWnacgShelf(html, host)
-        if (parsed.needLogin) {
-          this.onlineHasMore = false
-          this._lastWnacgFetchError = ''
-          // 标记一下:外层别再加一条「取列表失败」,同一件事弹两次很吵
-          this._wnacgShelfNeedLogin = true
-          this.printMessage('error', this.$t('m.wnacgShelfNeedLogin'))
-          return 0
-        }
-      } else {
-        parsed = parseWnacgList(html, host)
+      if (parsed.needLogin) {
+        this.onlineHasMore = false
+        this._lastWnacgFetchError = ''
+        // 标记一下:外层别再加一条「取列表失败」,同一件事弹两次很吵
+        this._wnacgShelfNeedLogin = true
+        this.printMessage('error', this.$t('m.wnacgShelfNeedLogin'))
+        return 0
       }
       // 排行榜分类页:卡片本身不带分类标记(pic_box 没有 cate-N 类),
       // 整页都是同一个类目 —— 把版块对应的顶层分类填给每一条(角标显示「单行本」而不是 tagged)
@@ -7865,22 +7884,74 @@ export default defineComponent({
         if (cname) for (const it of parsed.items) if (!it.category) it.category = cname
       }
       if ((this._wnacgGen || 0) !== gen) return 0
+      // ★ 空页 ≠ 到底(见上面重试那段的说明)。
+      //   只有「按页码推出来的地址」回空页,才说明站点确实没有这一页了。
+      if (!parsed.items.length) {
+        if (guessed) {
+          this.onlineHasMore = false
+          this.onlineLoadFailed = false
+          this._wnacgGuessedUrl = ''
+          return 0
+        }
+        this.onlineLoadFailed = true
+        this.onlineHasMore = true
+        return 0
+      }
+      this.onlineLoadFailed = false
       // ⚠ 去重:站点分类偶尔会在一页里重复同一条(合集带子条目时),重复卡会让「到底了」永远判不出来
       const exist = new Set(this.onlineItems.map(it => it.id))
       const fresh = parsed.items.filter(it => !exist.has(it.id))
       // ★ 关键修复:本页全是重复条目 ≠ 已经到底了。
       //   站点分类页确实会整页都是已出现过的条目(合集/分页边界重复),
       //   以前这里直接 onlineHasMore=false —— 于是「明明原站还能翻下一页,我们却显示没有更多了」。
-      //   现在:只要**站点还给了下一页地址**,就继续翻(本次没有新增也没关系,下一轮会拿到新的);
-      //   只有站点确实没有 nextUrl 时才算到底。
-      if (!fresh.length && !parsed.nextUrl) {
+      //   现在:只要**站点还给了下一页地址**,就继续翻。
+      // ⚠ 但「有 nextUrl」不能无限信:站点把越界页夹回最后一页时(常见于深分页),
+      //   那一页仍然会渲染「後頁」指向更深的页码,于是形成
+      //   「同一个 nextUrl → 同一批条目 → fresh=0 → 但还是有 nextUrl → 再翻一次」的死循环,
+      //   onlineHasMore 永远是 true,底部永远不显示「没有更多了」,每滚到底都白打一次请求。
+      //   所以这里补一道「连续空页」闸门:本页一条新增都没有就计数,连续 2 次直接收尾。
+      if (!fresh.length) {
+        this._wnacgEmptyStreak = (this._wnacgEmptyStreak || 0) + 1
+        // 站点没给下一页地址:一次空页就够判断到底了
+        // 给了下一页地址:容忍 1 次(可能是真的分页边界重复),连续 2 次仍然全空就认定到底
+        const limit = parsed.nextUrl ? 2 : 1
+        if (this._wnacgEmptyStreak >= limit) {
+          this.onlineHasMore = false
+          this._wnacgGuessedUrl = ''
+          this._wnacgEmptyStreak = 0
+          return 0
+        }
+        // 还没到上限:继续翻(保留 nextUrl,下一轮再看)
+        if (parsed.nextUrl) {
+          this.wnacgNextUrl = parsed.nextUrl
+          this._wnacgGuessedUrl = ''
+          this.wnacgPage += 1
+          this.onlineHasMore = true
+          return 0
+        }
         this.onlineHasMore = false
+        this._wnacgGuessedUrl = ''
+        this._wnacgEmptyStreak = 0
         return 0
       }
+      this._wnacgEmptyStreak = 0
       this.onlineItems = this.onlineItems.concat(fresh)
       this.wnacgPage += 1
-      this.wnacgNextUrl = parsed.nextUrl
-      this.onlineHasMore = !!parsed.nextUrl
+      // 站点没给「後頁」:按当前页地址推下一页(本页有新增才走到这里,见上面的闸门)
+      const guessNext = wnacgGuessNextPageUrl(url, parsed.thisPage || this.wnacgPage)
+      // 下一页地址:优先站点给的(带一次性令牌,必须原样用);站点没给就按页码推一页。
+      // ★ AI图集/深分页的页面上「後頁」链接会换写法甚至消失,只靠站点给 = 翻到那一页就断,
+      //   表现正是「加载到一定数量就再也加载不出来」。推出来的地址记下来,空页时按「真到底」收尾。
+      if (parsed.nextUrl) {
+        this.wnacgNextUrl = parsed.nextUrl
+        this._wnacgGuessedUrl = ''
+      } else if (guessNext) {
+        this.wnacgNextUrl = guessNext
+        this._wnacgGuessedUrl = guessNext
+      } else {
+        this.wnacgNextUrl = ''
+      }
+      this.onlineHasMore = !!this.wnacgNextUrl
       this.onlineLoadFailed = false
       // 翻页也像原站那样换一次广告(首页由首次注入负责,这里只管第 2 页起)
       if (this.wnacgPage > 1) this.scheduleWnacgAdRefresh()
@@ -7899,6 +7970,8 @@ export default defineComponent({
         guard += 1
         if (n > 0) { emptyRuns = 0; continue }
         if (!this.onlineHasMore) break        // 站点确实没有下一页了
+        // 这一页没抓到(壳页/断流):已经标成「加载失败」,不要再连着打 3 轮同样的请求
+        if (this.onlineLoadFailed) break
         emptyRuns += 1
         if (emptyRuns >= 3) break             // 连续 3 页无新内容:认为异常,停止
       }
@@ -7948,6 +8021,8 @@ export default defineComponent({
           this.onlineItems = []
           this.wnacgPage = 0
           this.wnacgNextUrl = ''
+          this._wnacgGuessedUrl = ''
+          this._wnacgEmptyStreak = 0
           this.onlineHasMore = true
         }
         if (!this.onlineItems.length) await this.appendWnacgPage()
