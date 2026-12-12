@@ -3843,6 +3843,26 @@ const renameImageFile = async (image) => {
 }
 
 const upscalingImage = ref(false)
+// ★ 2026-12 修「NAS(网页版/远程模式)里超分完成后,右键「属性」看到的还是超分前的尺寸/大小」。
+//
+//   根因不在属性这边,而在阅读器里的 filepath:网页模式下主进程会按「屏幕宽度」把过宽的页
+//   重新编码成一份缓存副本(resolveWidthLimit 在 WEB_MODE 下返回 screenWidth,见 index.js),
+//   前端拿到的 filepath 指向的就是那张**缓存图**,不是原图。
+//   超分把结果写到磁盘之后:
+//     · 画面:URL 没变 → 浏览器/缓存这张还是超分前的图(以前靠 bumpImageVersion 硬刷,刷的还是旧缓存);
+//     · 属性:showImageProperties 拿 filepath 去 stat → 读到的也是那张旧缓存 → 尺寸/大小全对不上。
+//   现在统一把这一页的 filepath 指到**超分产物本身**(替换原文件 = 原路径;另存 = 新文件;
+//   仅预览 = 临时文件),宽度/高度一并按超分结果更新,属性读的就是真正在看的那张图。
+const applyUpscaledToImage = (image, res) => {
+  if (!image || !res || !res.path) return
+  // 网页模式必须把磁盘路径转成 /api/file?path=... 的 URL,否则图片再也加载不出来
+  image.filepath = window.__WEB_MODE__ ? '/api/file?path=' + encodeURIComponent(res.path) : res.path
+  if (Number(res.width) > 0) image.width = Number(res.width)
+  if (Number(res.height) > 0) image.height = Number(res.height)
+  // 尺寸变了 → 版面/缩放缓存全部作废,否则排版还是按旧尺寸算的
+  frameStyleCache.clear()
+  bumpImageVersion(image.id)
+}
 const upscaleViewerImage = async (image) => {
   if (upscalingImage.value) return
   upscalingImage.value = true
@@ -3857,19 +3877,11 @@ const upscaleViewerImage = async (image) => {
         }))
         return
       }
+      // 无论哪种保存方式,超分完成后这一页都改成显示/属性读取超分产物(见上面的注释)
+      applyUpscaledToImage(image, res)
       if (res.mode === 'preview') {
-        // 仅预览:把阅读器里这张图换成超分结果(临时文件)。
-        // 网页版的 filepath 是 /api/file?path=... 的 URL,磁盘路径要转成 URL 才能显示。
-        image.filepath = window.__WEB_MODE__
-          ? '/api/file?path=' + encodeURIComponent(res.path)
-          : res.path
-        bumpImageVersion(image.id)
         printMessage('success', t('c.upscaleDone') + '(仅预览,未写入文件)')
       } else if (res.mode === 'replace') {
-        // 替换原文件:路径本来就没变;网页版绝不能拿磁盘路径覆盖 URL,否则图片再也加载不出来。
-        // 统一换 URL 版本号,保证浏览器重新拉取(否则会一直命中缓存,看不到超分效果)。
-        if (!window.__WEB_MODE__) image.filepath = res.path
-        bumpImageVersion(image.id)
         printMessage('success', '已替换原文件' + (res.note ? ':' + res.note : ''))
       } else {
         // 另存到文件夹:原图不动。提示里给出完整路径(网页版再给一个可点击的目录入口),
@@ -4197,15 +4209,10 @@ const runAutoUpscaleQueue = async () => {
         // 这里只额外带 skipFilter:能触发自动超分就说明这张图确实需要放大,不必再被阈值拦掉。
         const res = await ipcRenderer.invoke('upscale-image', image.filepath, { skipFilter: true })
         if (res && res.ok && !res.skipped && res.path) {
-          // 静默替换:不弹任何提示,超分完立刻显示超分后的图(尺寸一并更新,排版跟着重算)
-          if (res.width) image.width = res.width
-          if (res.height) image.height = res.height
-          // 网页版的 filepath 是 /api/file?path=... 的 URL,用磁盘路径覆盖它就再也加载不出来了
-          // (桌面版 filepath 本来就是磁盘路径,替换原文件时路径也没变,只有「另存」才需要更新)
-          if (!window.__WEB_MODE__) image.filepath = res.path
-          // 无论哪种模式都换一个 URL 版本号:替换原文件后 URL 不变会命中缓存,页面看不到超分效果
-          bumpImageVersion(image.id)
-          frameStyleCache.clear()
+          // 静默替换:不弹任何提示,超分完立刻显示超分后的图(尺寸一并更新,排版跟着重算)。
+          // ★ 必须走 applyUpscaledToImage:网页模式下阅读器拿到的是「按屏幕宽度缩放的缓存副本」,
+          //   只换版本号刷新的还是那张旧缓存 → 看起来「自动超分没生效」。
+          applyUpscaledToImage(image, res)
           console.log('[auto-upscale]', image.id, res.width + 'x' + res.height)
         }
       } catch (e) { /* 单张失败不影响后面的:继续用原图 */ }

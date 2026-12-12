@@ -44,7 +44,7 @@ const {
   _mange_reader
 } = require('./modules/init_folder_setting.js')
 const { findSameFile } = require('./fileLoader/folder.js')
-const { inventoryLibrary, diffInventory, snapshotFromInventory, loadSnapshotFile, saveSnapshotFile, archiveTypeOf } = require('./fileLoader/incremental.js')
+const { inventoryLibrary, diffInventory, snapshotFromInventory, loadSnapshotFile, saveSnapshotFile, archiveTypeOf, typeOfFile, isJunkNovelName, excludeRuleToRegex } = require('./fileLoader/incremental.js')
 const localModels = require('./modules/localModels.js')
 const ehLogin = require('./modules/ehLogin.js')
 // 出网分流(图片直连 / 站点走代理)由 modules/ehLogin.js 的 request() 统一负责,
@@ -3555,8 +3555,22 @@ const isSameOrUnder = (p, root) => {
   } catch (e) { return false }
 }
 // 编译排除规则正则:用户规则 + 自动规则(任一命中即排除)
+// ★ 2026-12:用户填的规则先过 excludeRuleToRegex 归一化 ——
+//   界面提示写的是正则,但很多人按通配符填(`*.txt` / `*广告*`),直接丢给 RegExp 会抛错,
+//   而下面的 catch 会把**用户规则整条丢掉**只剩自动规则,界面上毫无提示
+//   → 表现就是「设置里填了排除文件,扫描照样把文件扫进来」。现在通配符会被翻译成等价正则。
+// ★ 规则统一按**大小写不敏感**匹配:Windows 的库路径大小写本来就不固定
+//   (`\.JPG$` / `广告` 这类规则不该因为大小写写错就整条失效)。
+let excludeRuleNote = ''
 const compileExclude = () => {
-  const user = _.isEmpty(setting.excludeFile) ? '' : String(setting.excludeFile)
+  const rule = excludeRuleToRegex(setting.excludeFile)
+  const user = rule ? rule.source : ''
+  excludeRuleNote = ''
+  if (rule && rule.mode === 'glob') {
+    excludeRuleNote = `排除文件规则「${String(setting.excludeFile).trim()}」不是标准正则,已按通配符理解(* = 任意字符)`
+  } else if (rule && rule.mode === 'literal') {
+    excludeRuleNote = `排除文件规则「${String(setting.excludeFile).trim()}」无法作为正则,已按字面子串理解`
+  }
   // 数据目录本身必须排除:漫画库常常把数据目录放在自己内部(例如 /library/S/数据存放),
   // 里面的 cover / viewer / tmp / models / 数据库 全都不该出现在书架里。
   // 书路径的相对基准永远是「库文件夹」,所以「数据存放目录」和每个库自己的
@@ -3568,7 +3582,7 @@ const compileExclude = () => {
     .filter(d => d && !libRoots.some(r => isSameOrUnder(r, d)))
   const base = dataDirs.map(dirExcludePattern).concat(AUTO_EXCLUDE_PATTERNS)
   const all = (user ? [user] : []).concat(base)
-  const buildRe = (arr) => new RegExp('(' + arr.join(')|(') + ')')
+  const buildRe = (arr) => new RegExp('(' + arr.join(')|(') + ')', 'i')
   try {
     return buildRe(all)
   } catch (e) {
@@ -3676,7 +3690,15 @@ const processScanItem = async (ctx, filepath, type, fp) => {
   }
 }
 
-const runScan = async (ctx) => {
+// 扫描收尾信号:'Scan complete' 一到,前端就弹「扫描完成」并收掉进度条、重读书架。
+// ★多库依次扫描时只在**最后一个库**发一次:以前每个库各发一次,两个库就会连弹两次提示、
+//   而且第一库扫完就把进度条收了(后面的库还在跑,界面却显示已完成)。
+const signalScanComplete = (opts) => {
+  if (opts && opts.signalComplete === false) return
+  sendMessageToWebContents('Scan complete')
+}
+
+const runScan = async (ctx, opts = {}) => {
   // ★ ctx 由 runScanAll 显式传入(哪个库、哪个模型、哪个根目录/封面目录/快照文件),
   //   全程不再读全局 Manga / CURRENT_COVER_DIR / SNAPSHOT_FILE。
   //   事故复盘:这些全局量会在「几万文件的 await」期间被别的入口改掉,
@@ -3728,9 +3750,10 @@ const runScan = async (ctx) => {
   if (!scanRoot) {
     sendMessageToWebContents(`跳过库「${scanLib.name || scanLib.id}」:没有配置库文件夹路径`)
     setProgressBar(-1)
-    sendMessageToWebContents('Scan complete')
+    signalScanComplete(opts)
     return
   }
+  if (excludeRuleNote) sendMessageToWebContents(excludeRuleNote)
   const inv = await inventoryLibrary(scanRoot, { excludeRe })
   let list = inv.books
   const listLength = list.length
@@ -3747,7 +3770,7 @@ const runScan = async (ctx) => {
     // 以前会继续往下走,bookList 为 0 时连「存活率 <30%」那道保护都绕过,
     // 接着清理孤儿封面时"现有封面集合"是空的 → 把当前库的封面目录清空。
     setProgressBar(-1)
-    sendMessageToWebContents('Scan complete')
+    signalScanComplete(opts)
     return
   } else {
     sendMessageToWebContents(`从漫画库找到 ${listLength} 本漫画`)
@@ -3840,7 +3863,7 @@ const runScan = async (ctx) => {
   if (bookList.length > 0 && existData.length / bookList.length < 0.3) {
     sendMessageToWebContents(`扫描结果异常:仅找到 ${existData.length}/${bookList.length} 本漫画,已跳过清理,请检查漫画库是否可访问`)
     setProgressBar(-1)
-    sendMessageToWebContents('Scan complete')
+    signalScanComplete(opts)
     return
   }
   // ⚠ 顺序很重要:必须先删数据库记录,再删封面文件。
@@ -3901,7 +3924,7 @@ const runScan = async (ctx) => {
     console.log('save scan snapshot failed', e)
   }
   setProgressBar(-1)
-  sendMessageToWebContents('Scan complete')
+  signalScanComplete(opts)
 }
 
 // 依次扫描「当前切换框」里的每个库(用户要求:扫描按钮改成依次扫每个库)
@@ -4056,11 +4079,11 @@ ipcMain.handle('load-book-list', async (event, scan) => {
 // ★ 全程只用 ctx(模型/根目录/封面目录/快照文件),不再读全局 Manga / SNAPSHOT_FILE / setting.library。
 //   事故:增量扫描期间点了「库切换」,全局被换成别的库 → 枚举 A 库的书 bulkCreate 进 B 库、
 //   快照写进 B 库目录、删封面删到 B 库目录。ctx 把这一层钉死在本次扫描的库上。
-const runIncrementalScan = async (ctx) => {
+const runIncrementalScan = async (ctx, opts = {}) => {
   if (!ctx || !ctx.lib) {
     sendMessageToWebContents('增量扫描失败:没有可用的漫画库')
     setProgressBar(-1)
-    sendMessageToWebContents('Scan complete')
+    signalScanComplete(opts)
     return
   }
   const scanLib = ctx.lib
@@ -4074,7 +4097,7 @@ const runIncrementalScan = async (ctx) => {
   if (!libStat || !libStat.isDirectory()) {
     sendMessageToWebContents('扫描结果异常:漫画库目录不可访问,请检查挂载')
     setProgressBar(-1)
-    sendMessageToWebContents('Scan complete')
+    signalScanComplete(opts)
     return
   }
   // 快照里的库路径可能是带结尾分隔符的原样值(ctx.root 去掉了结尾分隔符):
@@ -4083,11 +4106,13 @@ const runIncrementalScan = async (ctx) => {
   if (!oldSnap || !sameLibrary || (oldSnap.excludeFile || '') !== excludeStr) {
     sendMessageToWebContents('增量扫描:无有效快照(库路径或排除规则变化),转为全量扫描')
     // 退化也走 ctx:否则又把「按哪个库扫」交回给全局状态
-    await runScan(ctx)
+    // ★opts 一并透传:多库依次增量扫描时,退化出来的全量扫描也不能在库与库之间发「Scan complete」
+    await runScan(ctx, opts)
     return
   }
   setProgressBar(0.02)
   const excludeRe = compileExclude()
+  if (excludeRuleNote) sendMessageToWebContents(excludeRuleNote)
   const diff = await diffInventory(scanRoot, oldSnap, { excludeRe })
   // 读取数据库并建立索引(与全量扫描相同的路径翻译;内存 Map 成本远低于枚举成本)
   // ★只规范化本次增量扫描的这个库(理由同 runScan:不能顺手 UPDATE 用户正在操作的其它库)
@@ -4106,8 +4131,13 @@ const runIncrementalScan = async (ctx) => {
   const seenCand = new Set(candidates.map(c => c.filepath))
   for (const p of Object.keys(diff.nextSnap.arch)) {
     if (seenCand.has(p) || bookMap.has(p)) continue
-    const t = archiveTypeOf(p)
-    if (t && !(excludeRe && excludeRe.test(p))) {
+    // ★ 2026-12:这里也要认纯文本小说(.txt)。以前只用 archiveTypeOf(),txt 虽然记在快照里,
+    //   却永远不会被补进候选 —— 「上次入库失败/漏项」的 txt 小说就再也补不回来了。
+    //   垃圾名的 txt(说明/广告/群号)与全量扫描同口径剔除,免得把漫画夹带的小文件当书。
+    const t = typeOfFile(p)
+    if (!t) continue
+    if (t === 'novel' && isJunkNovelName(p)) continue
+    if (!(excludeRe && excludeRe.test(p))) {
       seenCand.add(p)
       candidates.push({ filepath: p, type: t })
     }
@@ -4140,7 +4170,7 @@ const runIncrementalScan = async (ctx) => {
   if (diff.totalDirsCount > 50 && diff.removedDirsCount / diff.totalDirsCount > 0.8) {
     sendMessageToWebContents('扫描结果异常:检测到大量目录消失,可能漫画库不可访问,已跳过清理')
     setProgressBar(-1)
-    sendMessageToWebContents('Scan complete')
+    signalScanComplete(opts)
     return
   }
   const CONCURRENCY = scanConcurrency()
@@ -4237,7 +4267,7 @@ const runIncrementalScan = async (ctx) => {
     }
   }
   setProgressBar(-1)
-  sendMessageToWebContents('Scan complete')
+  signalScanComplete(opts)
 }
 
 ipcMain.handle('incremental-scan', async () => {
@@ -4250,27 +4280,59 @@ ipcMain.handle('incremental-scan', async () => {
   } else {
     isScanning = true
     scanCancelRequested = false
+    // ★ 2026-12 修「两个库放一个切换框里,增量扫描只扫了其中一个库」:
+    //   以前这里只取 currentLibrary()(活动库)扫一遍,而书架显示的是**整个切换框**的合并结果 ——
+    //   非活动库的新文件永远不会被增量扫进来(要等一次全量扫描)。
+    //   现在与全量扫描(runScanAll)同一口径:请求当时抓一份 boxLibraries() 钉住,
+    //   依次对每个库各建 ctx 各扫一遍。切库不会改变这次要扫的库集合。
+    const scanTargets = boxLibraries()
     // ★同步登记被扫的库(理由同 load-book-list 的 scan 分支:本 handler 紧接着要读一次书架)
-    const scanLibNow = currentLibrary()
-    scanningLibraryId = scanLibNow ? String(scanLibNow.id || '') : ''
+    scanningLibraryId = scanTargets.length ? String(scanTargets[0].id || '') : ''
     beginScan('开始增量扫描')
     sendMessageToWebContents('开始加载漫画库')
     // 后台执行:立即返回当前列表,不阻塞 UI,完成后通知前端刷新
     setImmediate(async () => {
       let cancelled = false
       try {
-        // ★ 用请求发起时抓到的库(scanLibNow),不要在 setImmediate 里重新读 currentLibrary():
-        //   后台任务开始时用户可能已经切了库,那时读到的就是另一个库 ——
-        //   而 scanningLibraryId 登记的还是旧库,快照/写库/规范化会互相错位。
-        const lib = scanLibNow || currentLibrary()
-        const ctx = await scanContextFor(lib)
-        // ★ 不再 openLibraryForScan(lib):ctx 已经带上了这个库的 model/封面目录/快照/缓存目录,
-        //   而这里切全局反而会把「用户刚刚切到的库」又打回被扫的库。
-        await runIncrementalScan(ctx)
-        cancelled = scanCancelRequested
-      // 增量扫描完成后同样要触发后台补全(以前只有全量扫描才触发,导致增量扫完的书一直没补)
-      // 取消时不补:用户刚点了取消,别马上又跑一遍重活
-      if (!cancelled) setImmediate(() => { runMetaBackfill().catch(() => {}) })
+        // 兜底:boxLibraries() 为空(没配切换框)时退回「活动库 + 所有已生效的库」,
+        // 保证老配置(不建切换框、只用一个库)行为不变。
+        const libs = scanTargets.length ? scanTargets : (currentLibrary() ? [currentLibrary()] : [])
+        if (!libs.length) {
+          sendMessageToWebContents('没有已生效的漫画库:请先在 设置 → 常用 给库填「库数据存放位置」')
+        }
+        for (let i = 0; i < libs.length; i++) {
+          // ★取消检查点(库之间):已经点过取消就不开下一个库
+          if (scanCancelRequested) { cancelled = true; break }
+          const lib = libs[i]
+          if (libs.length > 1) {
+            sendMessageToWebContents(`[${i + 1}/${libs.length}] 开始增量扫描库「${lib.name}」:${lib.path}`)
+          }
+          let ctx = null
+          try {
+            // ★ 每个库各自一份 ctx(模型/根目录/封面目录/快照/缓存目录),
+            //   runIncrementalScan 全程只读 ctx,不碰全局运行时 —— 扫 A 库不会写进 B 库。
+            ctx = await scanContextFor(lib)
+          } catch (e) {
+            sendMessageToWebContents(`跳过库「${lib.name}」:${String((e && e.message) || e)}`)
+            continue
+          }
+          // ★登记「正在扫描哪个库」:读书架看到它会跳过该库的路径规范化,别和扫描抢 SQLite 写锁
+          scanningLibraryId = String(lib.id || '')
+          try {
+            // ★库级完成信号一律压住:多库依次扫描时,第一库扫完就发「Scan complete」会让前端
+            //   提前弹「扫描完成」并收掉进度条(后面的库还在跑)。整轮结束后在下面统一发一次。
+            await runIncrementalScan(ctx, { signalComplete: false })
+          } finally {
+            // 单个库扫完/扫崩都要清掉,否则后续读书架会一直跳过这个库的规范化
+            scanningLibraryId = ''
+          }
+        }
+        cancelled = cancelled || scanCancelRequested
+        // 增量扫描完成后同样要触发后台补全(以前只有全量扫描才触发,导致增量扫完的书一直没补)
+        // 取消时不补:用户刚点了取消,别马上又跑一遍重活
+        if (!cancelled) setImmediate(() => { runMetaBackfill().catch(() => {}) })
+        // 整轮(可能多个库)结束:统一发一次完成信号(前端靠它收进度条 + 重读书架 + 弹提示)
+        sendMessageToWebContents('Scan complete')
         endScan(null)
         if (cancelled) { scanState.message = '扫描已取消'; broadcastScanStatus() }
       } catch (e) {
@@ -4328,14 +4390,16 @@ ipcMain.handle('force-gene-book-list', async (event, arg) => {
     sendMessageToWebContents('开始加载漫画库')
     setProgressBar(0.02)
     let list = await getBookFilelist(ctx.root)
-    if (!_.isEmpty(setting.excludeFile)) {
-      let excludeRe
-      try {
-        excludeRe = compileExclude()
-        list = _.filter(list, file => !excludeRe.test(file.filepath))
-      } catch {
-        console.log('Illegal regular expressions')
-      }
+    // ★ 2026-12:以前这段是「正则编译失败 → 静默跳过过滤」(整个 list 原样入库),
+    //   等于「重建库时排除文件完全失效」,而且只在控制台留一句 Illegal regular expressions。
+    //   现在规则已经过 excludeRuleToRegex 归一化,基本不会再抛;仍然兜住 null 的情况,
+    //   并把「规则按通配符/字面理解」这件事告诉用户。
+    const rebuildExcludeRe = compileExclude()
+    if (excludeRuleNote) sendMessageToWebContents(excludeRuleNote)
+    if (rebuildExcludeRe) {
+      list = _.filter(list, file => !rebuildExcludeRe.test(file.filepath))
+    } else {
+      console.log('[rebuild] 排除规则不可用,本次未按排除规则过滤')
     }
     if (!list || list.length === 0) {
       // 一本都没枚举到 = 路径不可用或选错了库:直接取消,不碰数据库、不碰封面

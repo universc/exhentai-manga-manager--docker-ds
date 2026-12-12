@@ -465,6 +465,9 @@
                 <template #prepend><span class="setting-label">{{$t('m.excludeFile')}}</span></template>
               </el-input>
             </div>
+            <!-- ★ 2026-12:提示这条规则会被怎么理解。以前填通配符(`*.txt`)时主进程把它当正则编译,
+                 抛错后**用户规则被整条丢掉**(只剩自动排除),界面一点提示都没有 —— 用户以为"排除了"其实没生效。 -->
+            <div v-if="excludeFileHint" class="setting-line toolbar-tip" style="color: var(--el-color-warning, #e6a23c)">{{ excludeFileHint }}</div>
             <div class="setting-line toolbar-tip">{{$t('m.excludeFileAuto')}}</div>
           </el-col>
           <!-- ★ 2026-11 移除:「文件夹树宽度」这个设置项已经无效 ——
@@ -1852,41 +1855,30 @@
                   <el-button class="function-button" type="danger" plain @click="exitServerMode">{{$t('m.exitServerMode')}}</el-button>
                 </div>
               </template>
-              <!-- 未连接:填地址与账户后连接 -->
+              <!-- 未连接:只填 IP/端口,点唯一那颗「使用远程模式」按钮 → 客户端重启并进入登录界面。
+                   ★ 2026-12 按用户要求改:原来这里有「测试连接 / 重启并连接」两颗按钮,
+                     外加「账户 / 密码」两个框 —— 用户反馈「填了 IP 和密码一点用都没有,
+                     还是得重启软件再输一遍」。账户密码本来由登录界面负责(登录一次就会记住),
+                     这两颗按钮也一个能测不能进、一个点了不生效,所以整个收成一颗按钮。 -->
               <template v-else>
                 <el-row :gutter="8">
                   <el-col :span="12">
                     <div class="setting-line">
-                      <el-input v-model="remoteIp" :placeholder="$t('m.remoteIpPlaceholder')" @change="syncRemoteServer">
+                      <el-input v-model="remoteIp" :placeholder="$t('m.remoteIpPlaceholder')">
                         <template #prepend><span class="setting-label">{{$t('m.remoteIp')}}</span></template>
                       </el-input>
                     </div>
                   </el-col>
                   <el-col :span="12">
                     <div class="setting-line">
-                      <el-input v-model.number="remotePort" placeholder="10000" @change="syncRemoteServer">
+                      <el-input v-model.number="remotePort" placeholder="10000">
                         <template #prepend><span class="setting-label">{{$t('m.remotePort')}}</span></template>
-                      </el-input>
-                    </div>
-                  </el-col>
-                  <el-col :span="12">
-                    <div class="setting-line">
-                      <el-input v-model="setting.remoteUsername" :placeholder="$t('m.loginUsername')" @change="saveSetting">
-                        <template #prepend><span class="setting-label">{{$t('m.remoteUsername')}}</span></template>
-                      </el-input>
-                    </div>
-                  </el-col>
-                  <el-col :span="12">
-                    <div class="setting-line">
-                      <el-input v-model="setting.remotePassword" type="password" show-password :placeholder="$t('m.loginPassword')" @change="saveSetting">
-                        <template #prepend><span class="setting-label">{{$t('m.remotePassword')}}</span></template>
                       </el-input>
                     </div>
                   </el-col>
                   <el-col :span="24">
                     <div class="setting-line function-button-row">
-                      <el-button class="function-button" plain @click="testRemoteServer">{{$t('m.testConnection')}}</el-button>
-                      <el-button class="function-button" type="primary" plain :disabled="!remoteIp" @click="relaunchRemoteMode">{{$t('m.relaunchConnect')}}</el-button>
+                      <el-button class="function-button" type="primary" plain :disabled="!remoteIp" @click="enterRemoteMode">{{$t('m.useRemoteMode')}}</el-button>
                     </div>
                   </el-col>
                 </el-row>
@@ -4017,13 +4009,23 @@ const exitServerMode = async () => {
   if (!showDesktopUI.value) return
   await ipcRenderer.invoke('switch-to-local-mode')
 }
-const syncRemoteServer = () => {
-  const ip = (remoteIp.value || '').trim()
+// ---------- NAS 远程漫画库 ----------
+// 唯一入口「使用远程模式」:写入服务器地址 → 重启 → 重启后客户端会加载 NAS 的界面,
+// 未登录时直接停在登录界面(账户/密码在那里输,登录一次就会记住)。
+// ★ 2026-12 按用户要求:原来「测试连接 / 重启并连接」两颗按钮分工不明,填完 IP 和密码
+//   点下去也不生效,用户只能自己关掉软件再开。现在一颗按钮做完「保存 + 重启」。
+const enterRemoteMode = async () => {
+  if (!showDesktopUI.value) return
+  const ip = String(remoteIp.value || '').trim()
   const port = Number(remotePort.value)
-  if (ip && port > 0 && port < 65536) {
-    setting.value.remoteServer = `http://${ip}:${port}`
-    saveSetting()
+  if (!ip || !(port > 0 && port < 65536)) {
+    printMessage('warning', t('m.remoteServerEmpty'))
+    return
   }
+  setting.value.remoteServer = `http://${ip}:${port}`
+  // 不走防抖:必须确认落盘后再重启,否则重启回来读到的还是旧配置
+  await ipcRenderer.invoke('save-setting', _.cloneDeep(setting.value))
+  await ipcRenderer.invoke('relaunch-app')
 }
 
 // ---------- 本地模式:数据文件位置 ----------
@@ -4058,27 +4060,23 @@ const applyDataPath = async () => {
 }
 
 // ---------- NAS 远程漫画库 ----------
-const testRemoteServer = async () => {
-  if (!showDesktopUI.value) return
-  const url = (setting.value.remoteServer || '').trim()
-  if (!url) {
-    printMessage('info', t('m.remoteServerEmpty'))
-    return
+// 「测试连接」与「重启并连接」已合并进上面的 enterRemoteMode:
+// 远程模式的唯一出口是「使用远程模式」→ 保存地址 → 重启 → 登录界面。
+
+// ---------- 「排除文件」规则的写法提示 ----------
+// 主进程(excludeRuleToRegex)的归一化顺序:合法正则原样用 → 通配符(* / ?)转正则 → 字面子串。
+// 这里只负责把「会被怎么理解」提前说清楚,免得用户以为填了没生效。
+const excludeFileHint = computed(() => {
+  const v = String(setting.value?.excludeFile || '').trim()
+  if (!v) return ''
+  try {
+    new RegExp(v)
+    return ''
+  } catch (e) {
+    if (/[*?]/.test(v)) return t('m.excludeFileGlobHint')
+    return t('m.excludeFileInvalidHint')
   }
-  const res = await ipcRenderer.invoke('test-remote-server', url)
-  if (res?.ok) {
-    printMessage('success', t('m.remoteServerOk') + (res.version ? ` v${res.version}` : '') + (res.auth ? ` · ${t('m.remoteServerAuth')}` : ''))
-  } else {
-    printMessage('error', t('m.remoteServerFail') + (res?.error && res.error !== 'empty' ? `: ${res.error}` : ''))
-  }
-}
-const relaunchRemoteMode = async () => {
-  if (!showDesktopUI.value) return
-  // 先把 IP/端口/账户写入配置(不走防抖),确保重启后生效
-  syncRemoteServer()
-  await ipcRenderer.invoke('save-setting', _.cloneDeep(setting.value))
-  await ipcRenderer.invoke('relaunch-app')
-}
+})
 
 // ---------- 网页版(Docker)账户管理:仅管理员 ----------
 const isAdmin = computed(() => {

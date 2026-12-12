@@ -206,8 +206,9 @@
                (添加/智能生成/编辑/保存/退出)。用户要求把它们做进右侧面板里 ——
                现在都在 EditView.vue 的面板头部 .emm-manage-actions 中,工具栏不再占位。 -->
           <!-- 设置按钮已并入上面的排序序列(常驻,不可隐藏) -->
-          <!-- 上下文按钮(仅 Win 远程桌面模式) = 服务器配置 -->
-          <el-button v-if="showContextButton" :icon="contextButton.icon" plain @click="contextButton.action()" :title="$t(contextButton.titleKey)"></el-button>
+          <!-- ★ 2026-12:原来这里有个「服务器配置」按钮(Win 远程桌面模式才有),
+               用户要求删除 —— 远程模式下要改服务器只能走托盘菜单 Exit Remote NAS Mode
+               退回本地模式再重新配置,所以这个按钮纯属摆设。 -->
           <!-- ⋯ 溢出收纳:一行放不下的按钮收进这里(显示项、顺序、行为都与工具栏上的按钮一致)
                唤出与收纳规则见 methods.recalcToolbarOverflow -->
           <el-dropdown v-if="toolbarCollapsedIds.length" trigger="click" @command="runToolbarAction">
@@ -725,7 +726,7 @@ import { defineComponent } from 'vue'
 import { ElMessageBox } from 'element-plus'
 import { Setting as SettingIcon, FullScreen, Edit, Loading, Close, Clock, InfoFilled, Warning, Refresh, ArrowLeft, FolderOpened, MoreFilled, Sort, Plus, Trophy } from '@element-plus/icons-vue'
 import { ArrowTrendingLines20Filled, Collections24Regular, Search32Filled, Save16Regular, Wand24Regular } from '@vicons/fluent'
-import { MdShuffle, MdRefresh, MdSync, MdCodeDownload, MdExit, MdBook, MdColorPalette, MdFolderOpen, MdCloudDone, MdPhonePortrait, MdTabletPortrait, MdDesktop, MdFunnel, MdTrash, MdCloudDownload, MdPlay, MdPause } from '@vicons/ionicons4'
+import { MdShuffle, MdRefresh, MdSync, MdCodeDownload, MdExit, MdBook, MdColorPalette, MdFolderOpen, MdPhonePortrait, MdTabletPortrait, MdDesktop, MdFunnel, MdTrash, MdCloudDownload, MdPlay, MdPause } from '@vicons/ionicons4'
 import { TreeViewAlt, CicsSystemGroup, Catalog } from '@vicons/carbon'
 
 import { getWidth, fetchRecentReadRecords, readRecordSite, removeReadRecord, clearReadRecords, isContextMenuItemEnabled, sortContextMenuItems, mergeContextMenuOptions, applyCustomTheme, applyFavicon, applyCoverStyle, applyAppName, defaultToolbarButtons, ensureToolbarButtons, insertMissingToolbarItems, TOOLBAR_NEW_ITEMS, TOOLBAR_ALWAYS_ITEMS, clearCustomTheme, applyPixelTheme, toAssetUrl, parsePageSizes, tagDisplayName, tagColorOf, galleryCategoryName as galleryCategoryNameOf, tagDisplayPrefix as tagDisplayPrefixOf, retryBookCover, compareCollectionBooks, defaultUiSettings, collectionMemberKey, collectionMemberKeys } from './utils.js'
@@ -815,7 +816,7 @@ export default defineComponent({
     return {
       SettingIcon, FullScreen, Edit, Loading, Close, Clock, InfoFilled, Warning, Refresh, ArrowLeft, FolderOpened, MdPlay, MdPause, Sort,
       Collections24Regular, Search32Filled, ArrowTrendingLines20Filled, Save16Regular, Wand24Regular,
-      MdRefresh, MdCodeDownload, MdExit, MdShuffle, MdFolderOpen, MdCloudDone, MoreFilled,
+      MdRefresh, MdCodeDownload, MdExit, MdShuffle, MdFolderOpen, MoreFilled,
       MdPhonePortrait, MdTabletPortrait, MdDesktop, MdFunnel, MdTrash, MdCloudDownload,
       // 排行按钮的奖杯(element-plus icons):不加进 setup 返回,模板里 :icon="Trophy" 拿到的是 undefined
       Trophy,
@@ -972,6 +973,11 @@ export default defineComponent({
       // 上次「筛选」写进搜索栏的关键词。用它区分「筛选写的词」与「用户手打的词」:
       // 只有前者会在筛选里把关键词清空后被一起清掉,手打的搜索不会被误删。
       filterAppliedKeyword: '',
+      // ★ 2026-12 真正生效的搜索词(搜索框里有字 ≠ 已经搜过)。
+      // 所有「重排/刷新整库」的路径(bookList watcher、合集聚合、加合集、扫描批次…)
+      // 都要按它把结果再筛一遍 —— 否则搜索一遇到这些刷新就退回整库(用户说的「退出搜索」)。
+      // 取消搜索(清空搜索框)、切库时清空。
+      searchAppliedKeyword: '',
       currentPage_: 1,
       progress: 0,
       // 后台扫描是否进行中(用于扫描按钮 loading 与进度条动画)
@@ -1637,14 +1643,8 @@ export default defineComponent({
     uiModeLabelKey () {
       return 'm.uiMode' + (this.uiMode.charAt(0).toUpperCase() + this.uiMode.slice(1))
     },
-    // 工具栏上下文按钮:仅 Win 远程桌面模式保留「服务器配置」
-    // (本地模式的「打开库文件夹」按钮已删除,该位置改回界面模式按钮,见 toolbarButtonDefinitions 的 uiMode)
-    contextButton () {
-      return { icon: MdCloudDone, titleKey: 'm.serverConfig', action: () => this.openServerConfig() }
-    },
-    showContextButton () {
-      return this.isRemoteDesktop
-    },
+    // 工具栏上下文按钮已删除(用户要求):Win 远程桌面模式不再显示「服务器配置」。
+    // 本地模式的「打开库文件夹」按钮也早就删了。
     // 自定义每页显示条数选项(逗号分隔;始终包含当前每页数量,避免选择栏失效)
     pageSizeOptions () {
       const parsed = parsePageSizes(this.setting?.customPageSizes)
@@ -2828,6 +2828,10 @@ export default defineComponent({
       this.searchString = ''
       this.searchTyping = ''
       this.filterAppliedKeyword = ''
+      // 切库了:搜索状态(含取消搜索用的快照)属于旧库,必须一起清掉 ——
+      // 否则在新库按 X 会把旧库那一屏贴回来。
+      this.searchAppliedKeyword = ''
+      this.searchPrevState = null
       // 在线库切走:清掉游标与条目,免得把上一个来源的列表当成新库先摆出来
       // (回到同一个来源时仍有 sessionStorage 缓存兜底,不会重新打网络)
       this.onlineItems = []
@@ -3227,7 +3231,8 @@ export default defineComponent({
         this.handleSortChangeInner(val, bookList)
       } catch (e) {
         console.error('[sort/filter] 重排失败,回落到完整书架:', e)
-        this.displayBookList = Array.isArray(this.bookList) ? this.bookList.slice() : []
+        // 搜索生效时也别把整库铺出来:至少仍然只显示搜索结果
+        this.displayBookList = this.searchResultList(Array.isArray(this.bookList) ? this.bookList.slice() : [])
         try { this.chunkList(true) } catch (_) { /* 已经尽力 */ }
       }
     },
@@ -3243,9 +3248,14 @@ export default defineComponent({
       //     随后 shouldRenderCard 又不认它们 → 界面卡住不切换(用户反馈)。
       this.sortValue = val
       this.saveSortState()
+      // ★ 2026-12 搜索生效时,任何「重排」都必须先过一遍搜索条件。
+      //   这里是最关键的收口:bookList watcher(增删改/扫描批次/重读库)、合集聚合对齐、
+      //   加合集、筛选确定 …… 全部最终都走到 handleSortChange(this.sortValue, this.bookList)。
+      //   以前它们传的是整库,displayBookList 当场变回整库 —— 用户看到的就是
+      //   「做点操作就退出搜索回到主界面」。searchResultList 幂等,已被筛过的列表再过一次不变。
       // 「筛选」生效时,所有列表路径都在这里被就地过滤一次(没设筛选时等于原样返回)
-      bookList = this.applyEhFilter(bookList)
-      const allBooks = this.applyEhFilter(this.bookList)
+      bookList = this.searchResultList(this.applyEhFilter(bookList))
+      const allBooks = this.searchResultList(this.applyEhFilter(this.bookList))
       switch(val){
         case 'mark':
           // EH在线 的「仅收藏」已经在取数据时换成了账号收藏页,这里不能再按本地 mark 过滤(会全空)
@@ -3497,6 +3507,8 @@ export default defineComponent({
       this.searchTyping = String(val || '')
       if (val) return
       this.searchString = ''
+      // 取消搜索:已生效的搜索词一起清掉,后续刷新才会回到整库口径
+      this.searchAppliedKeyword = ''
       const snap = this.searchPrevState
       this.searchPrevState = null
       // 没有快照(用户没搜过就清空):什么都不用做
@@ -3605,7 +3617,8 @@ export default defineComponent({
       //   ② 本地库重排后 chunkDisplayBookList 的渲染量也会变,滚动位置对不上。
       //   存下来再贴回去 = 零计算、零请求、零闪烁。
       // ======================================================================
-      const hasQuery = !!String(this.searchString || '').trim()
+      const kw = String(this.searchString || '').trim()
+      const hasQuery = !!kw
       if (!this.searchPrevState && hasQuery) {
         this.searchPrevState = {
           currentPage: this.currentPage,
@@ -3640,62 +3653,32 @@ export default defineComponent({
         if (addToHistory) this.actionHistory.push({type: 'search', value: this.searchString})
         return
       }
-      const checkCondition = (bookString, bookInfo) => {
-        const searchStringArray = this.searchString ? this.searchString.split(/\s+(?=(?:[^\'"]*[\'"][^\'"]*[\'"])*[^\'"]*$)/) : []
-        const orCondition = _.filter(searchStringArray, (str) => str.startsWith('~'))
-        const andCondition = _.filter(searchStringArray, (str) => !str.startsWith('~'))
-        return _.some([andCondition, ...orCondition], (condition) => {
-          if (_.isArray(condition)) {
-            return _.every(condition, (str) => {
-              try {
-                if (_.startsWith(str, ':')) {
-                  const type = str.slice(1, 6)
-                  if (str[6] === '>') {
-                    switch (type) {
-                      case 'mtime':
-                      case 'atime':
-                      case 'ptime':
-                        return bookInfo[type] >= new Date(str.slice(7))
-                      case 'count':
-                        return bookInfo[type] > parseInt(str.slice(7), 10)
-                    }
-                  } else if (str[6] === '<') {
-                    switch (type) {
-                      case 'mtime':
-                      case 'atime':
-                      case 'ptime':
-                        return bookInfo[type] <= new Date(str.slice(7))
-                      case 'count':
-                        return bookInfo[type] < parseInt(str.slice(7), 10)
-                    }
-                  } else if (str[6] === '=') {
-                    switch (type) {
-                      case 'mtime':
-                      case 'atime':
-                      case 'ptime':
-                        return bookInfo[type].toLocaleDateString() === new Date(str.slice(7)).toLocaleDateString()
-                      case 'count':
-                        return bookInfo[type] === parseInt(str.slice(7), 10)
-                    }
-                  } else {
-                    return false
-                  }
-                } else if (_.startsWith(str, '-')) {
-                  return !bookString.includes(str.slice(1).replace(/["']/g, '').replace(/[$]/g, '"').toLowerCase())
-                } else {
-                  return bookString.includes(str.replace(/["']/g, '').replace(/[$]/g, '"').toLowerCase())
-                }
-              } catch {
-                return false
-              }
-            })
-          } else {
-            return bookString.includes(condition.slice(1).replace(/["']/g, '').replace(/[$]/g, '"').toLowerCase())
-          }
-        })
+      // ★ 2026-12 搜索的两处修复都靠这一句起步:
+      //   ① 记下「已生效的搜索词」。以前只有 searchString 一个字段 —— 它跟着输入框实时变,
+      //      没法区分「正在输入」和「已经搜过」,所以任何刷新路径都只能按整库重排,
+      //      搜索就退掉了。searchAppliedKeyword 是**真正生效**的那份词。
+      //   ② 结果列表统一交给 searchResultList():它顺带把「已收进合集的成员书」从结果里去掉
+      //      (合集卡里已经有了,再单独列一张就是同一本漫画重复显示)。
+      this.searchAppliedKeyword = kw
+      if (!this.sortValue || ['mark', 'hidden', 'collection'].includes(this.sortValue)) this.sortValue = 'addDescend'
+      this.displayBookList = this.searchResultList(this.bookList)
+      this.handleSortChange(this.sortValue, this.displayBookList)
+      if (this.currentUI() === 'edit-manage') {
+        this.$refs.EditViewRef.selectBookList = []
+        // 清「全量」bookList:被搜索条件挡在 visible 之外的书如果留着 selected=true,
+        // 卡片会显示 ✓ 但不在 selectBookList 里,计数偏小且批量操作漏书、还取消不掉。
+        this.bookList.forEach(book => book.selected = false)
+      } else if (addToHistory) {
+        this.actionHistory.push({type: 'search', value: this.searchString})
       }
-      this.displayBookList = _.filter(this.bookList, (book) => {
-        const bookString = JSON.stringify(
+    },
+    // ---------- 搜索条件(可复用) ----------
+    // 一本书的「可搜索文本」:标题/日文标题/状态/路径/URL/全部标签/类别。
+    // 抽出来是为了让「搜索结果」和「刷新后重新套用搜索」走同一套口径,不会两处不一致。
+    bookmarkSearchText (book) {
+      if (!book) return ''
+      try {
+        return JSON.stringify(
           _.assign(
             {},
             _.pick(book, ['title', 'title_jpn', 'status', 'filepath', 'url', 'pageDiff']),
@@ -3708,24 +3691,110 @@ export default defineComponent({
             }
           )
         ).toLowerCase()
-        const bookInfo = {
-          mtime: new Date(book.mtime),
-          atime: new Date(book.date),
-          ptime: new Date(book.posted * 1000),
-          count: book.readCount
-        }
-        return checkCondition(bookString, bookInfo)
-      })
-      if (!this.sortValue || ['mark', 'hidden', 'collection'].includes(this.sortValue)) this.sortValue = 'addDescend'
-      this.handleSortChange(this.sortValue, this.displayBookList)
-      if (this.currentUI() === 'edit-manage') {
-        this.$refs.EditViewRef.selectBookList = []
-        // 清「全量」bookList:被搜索条件挡在 visible 之外的书如果留着 selected=true,
-        // 卡片会显示 ✓ 但不在 selectBookList 里,计数偏小且批量操作漏书、还取消不掉。
-        this.bookList.forEach(book => book.selected = false)
-      } else if (addToHistory) {
-        this.actionHistory.push({type: 'search', value: this.searchString})
+      } catch (e) {
+        // tags 被外部写坏(不是对象)时不要让整次搜索炸掉
+        return JSON.stringify({ title: book.title, title_jpn: book.title_jpn }).toLowerCase()
       }
+    },
+    // 搜索语法:空格分词、~ 为或条件、- 为排除、:mtime/:atime/:ptime/:count 比较、
+    // 词尾 $ 代表带空格的标签。与原来 searchBook 里那段完全同一套实现(只是搬了个家)。
+    matchSearchKeyword (book, keyword) {
+      const kw = String(keyword == null ? '' : keyword)
+      if (!kw.trim()) return true
+      const bookString = this.bookmarkSearchText(book)
+      const bookInfo = {
+        mtime: new Date(book.mtime),
+        atime: new Date(book.date),
+        ptime: new Date(book.posted * 1000),
+        count: book.readCount
+      }
+      const checkCondition = (str0) => {
+        try {
+          if (_.startsWith(str0, ':')) {
+            const type = str0.slice(1, 6)
+            if (str0[6] === '>') {
+              switch (type) {
+                case 'mtime':
+                case 'atime':
+                case 'ptime':
+                  return bookInfo[type] >= new Date(str0.slice(7))
+                case 'count':
+                  return bookInfo[type] > parseInt(str0.slice(7), 10)
+              }
+            } else if (str0[6] === '<') {
+              switch (type) {
+                case 'mtime':
+                case 'atime':
+                case 'ptime':
+                  return bookInfo[type] <= new Date(str0.slice(7))
+                case 'count':
+                  return bookInfo[type] < parseInt(str0.slice(7), 10)
+              }
+            } else if (str0[6] === '=') {
+              switch (type) {
+                case 'mtime':
+                case 'atime':
+                case 'ptime':
+                  return bookInfo[type].toLocaleDateString() === new Date(str0.slice(7)).toLocaleDateString()
+                case 'count':
+                  return bookInfo[type] === parseInt(str0.slice(7), 10)
+              }
+            } else {
+              return false
+            }
+          } else if (_.startsWith(str0, '-')) {
+            return !bookString.includes(str0.slice(1).replace(/["']/g, '').replace(/[$]/g, '"').toLowerCase())
+          } else {
+            return bookString.includes(str0.replace(/["']/g, '').replace(/[$]/g, '"').toLowerCase())
+          }
+        } catch (e) {
+          return false
+        }
+        return false
+      }
+      const parts = kw.split(/\s+(?=(?:[^\'"]*[\'"][^\'"]*[\'"])*[^\'"]*$)/)
+      const orCondition = _.filter(parts, (str) => str.startsWith('~'))
+      const andCondition = _.filter(parts, (str) => !str.startsWith('~'))
+      return _.some([andCondition, ...orCondition], (condition) => {
+        if (_.isArray(condition)) return _.every(condition, checkCondition)
+        return bookString.includes(condition.slice(1).replace(/["']/g, '').replace(/[$]/g, '"').toLowerCase())
+      })
+    },
+    // 搜索结果里去掉「已经被合集卡代表」的成员书。
+    // ★ 用户反馈「搜索时重复显示已在合集的漫画」:合集卡本身就在结果里,
+    //   成员书再单独列一张,同一本漫画就出现两次(合集卡点开还是它)。
+    //   这里不看 collectionHide 标志(那个标志在某些刷新时序下可能是过期的),
+    //   直接按「结果里这些合集卡包含哪些成员」现算一遍 —— 只有合集卡真的在结果里才隐藏成员,
+    //   合集卡不在(关键词只命中某本成员)时成员照常显示,不会把书藏没了。
+    stripCollectionMembersInResults (list) {
+      if (!Array.isArray(list) || list.length < 2) return list
+      const cards = list.filter(book => book && book.isCollection)
+      if (!cards.length) return list
+      const covered = new Set()
+      for (const card of cards) {
+        let keys = Array.isArray(card._memberKeys) && card._memberKeys.length ? card._memberKeys : null
+        if (!keys) keys = Array.isArray(card.ids) && card.ids.length ? card.ids : (Array.isArray(card.list) ? card.list : [])
+        for (const k of keys) { if (k != null && String(k) !== '') covered.add(String(k)) }
+        // 聚合条目挂的实时成员也一起算上(老数据可能只有 _members)
+        if (Array.isArray(card._members)) {
+          for (const m of card._members) for (const k of collectionMemberKeys(m)) covered.add(String(k))
+        }
+      }
+      if (!covered.size) return list
+      return list.filter(book => {
+        if (!book || book.isCollection) return true
+        const keys = collectionMemberKeys(book)
+        return !keys.some(k => covered.has(String(k)))
+      })
+    },
+    // 按「已生效的搜索词」筛一遍,再去掉被合集卡代表的成员。
+    // 搜索词为空 → 原样返回(等于没搜索)// 幂等:对已经筛过的列表再调一次结果不变。
+    searchResultList (list) {
+      if (!Array.isArray(list)) return list
+      const kw = String(this.searchAppliedKeyword || '').trim()
+      if (!kw) return list
+      const matched = list.filter(book => book && this.matchSearchKeyword(book, kw))
+      return this.stripCollectionMembersInResults(matched)
     },
     handleSearchString (string) {
       this.$refs.BookDetailDialogRef.dialogVisibleBookDetail = false
@@ -4403,11 +4472,6 @@ export default defineComponent({
     openLibraryFolder () {
       ipcRenderer.invoke('open-library-folder')
     },
-    // 网页模式/网页版:服务器配置(打开设置并定位到常用页的服务器配置)
-    openServerConfig () {
-      this.$refs.SettingRef.dialogVisibleSetting = true
-      this.$refs.SettingRef.activeSettingPanel = 'general'
-    },
 
     handleMoveFile (book) {
       this.moveFileTargetBook = book
@@ -4589,6 +4653,9 @@ export default defineComponent({
     //   (实测:4 本书 + 1 个两人合集 → DOM 只剩 2 张卡,要手动重排才恢复)。
     //   重启后时好时坏,就是这个先后顺序的抖动。
     syncShelfAfterCollectionAggregate (bookList) {
+      // ★ 搜索生效时,对齐的基准只能是「搜索结果」这一份 —— 拿整库对齐会把搜索退掉
+      //   (加合集 / 删合集 / 扫描批次刷新都会走到这里)。
+      const base = this.searchResultList(bookList)
       if (this.sortValue === 'shuffle') {
         // shuffle 的 displayBookList 是洗牌副本:整表重洗一遍,用户会看到顺序乱跳。
         // 增量对齐:① 上一轮的聚合条目按 id 找到本轮的新对象**原位替换**
@@ -4596,10 +4663,10 @@ export default defineComponent({
         //   ③ 真正新进来的合集条目按现有顺序追加到末尾。最后 keepPage 重算当前页,不回顶。
         //   ⚠ 用 Map 按 id 找新对象:库里上万本书时不能用 find 逐个捞(O(n²))。
         const freshById = new Map()
-        for (const book of bookList) {
+        for (const book of base) {
           if (book && book.isCollection) freshById.set(book.id, book)
         }
-        const current = new Set(bookList)
+        const current = new Set(base)
         const rebuilt = []
         for (const book of this.displayBookList) {
           if (current.has(book)) {
@@ -4610,7 +4677,7 @@ export default defineComponent({
           }
         }
         const shown = new Set(rebuilt)
-        const added = bookList.filter(book => !shown.has(book))
+        const added = base.filter(book => !shown.has(book))
         this.displayBookList = rebuilt.concat(added)
         this.chunkList(true)
         return
@@ -4618,7 +4685,7 @@ export default defineComponent({
       // 其余排序:按完整 bookList 重排一次。合集条目带着 date/rating 等聚合字段,
       // 会插在它该在的位置;各分支末尾的 chunkList(true) 保证不回顶、不跳页。
       // 「仅合集」视图的行为不变(以前就是在这里重排的)。
-      this.handleSortChange(this.sortValue, bookList)
+      this.handleSortChange(this.sortValue, base)
     },
     // 一个 frame 里两个分支都可能不渲染(例如已收进合集的普通书 collectionHide=true),
     // 但 v-for 已经占了位 → 书架出现空白卡片位。把条件提到 frame 上,不渲染就不占位。
@@ -5219,11 +5286,20 @@ export default defineComponent({
       }
       this.printMessage('success', this.$t('m.filterApplied'))
     },
-    // 空列表里的「重新加载」:与工具栏那个刷新按钮同一个动作
-    // (本地库重新扫描 / EH 在线重新拉第一页)
-    reloadFromEmpty () {
-      if (this.onlineActive) this.reloadOnline()
-      else this.loadBookList(true)
+    // 空列表里的「重新加载」
+    //  · 在线库:重新拉第一页(EH / 紳士漫畫)
+    //  · 本地库:重新搜索一次 —— 重读一次列表(不扫盘),再按当前关键词重跑一遍搜索。
+    //    ★ 2026-12 按用户要求改:以前传 true = 重新扫描漫画目录 —— 明明只是「搜索没结果」
+    //      却去把整个库重扫一遍,大库上要等好几分钟(界面上还是空的,看着像卡死)。
+    //      现在不扫盘:这次只负责「再搜一次」,库里的新文件走正常的刷新/扫描。
+    async reloadFromEmpty () {
+      if (this.onlineActive) { this.reloadOnline(); return }
+      // loadBookList(false) = 只读数据库里已有的列表,不触发扫描
+      await this.loadBookList(false)
+      if (!String(this.searchString || '').trim()) return
+      // loadBookList 的重排会把 displayBookList 还原成整库 → 等这一轮渲染跑完再重搜
+      await this.$nextTick()
+      this.searchBook(false)
     },
     // ---------- 下载(第 13 轮)----------
     // 记一下「这条记录已经删了」:之后任何迟到的 progress / done / 记录拉取都不许把它塞回来。
@@ -7455,6 +7531,12 @@ export default defineComponent({
     },
     // 在线库:把已取到的条目映射成「书」塞进书架原本的数据流(按来源选解析器)
     applyOnlineList () {
+      // ★ 2026-12 修「快速切库时,在线库的漫画跑到本地库的卡片上」:
+      //   在线列表的取数据是异步的(拉页面 → 补页 → 再 apply),而切到本地库只是同步改状态;
+      //   在途的那次 applyOnlineList 回来时 onlineActive 已经 false,却照样 this.bookList = list
+      //   —— 本地书架上于是冒出整页在线库的画廊卡(点进去还没有本地文件)。
+      //   所有「写书架」的在线路径都必须经过这里,所以闸门放在唯一的出口上。
+      if (!this.onlineActive) return
       const mapper = this.wnacgActive ? wnacgToBook : galleryToBook
       const fresh = this.onlineItems.map(mapper).filter(Boolean)
       // ★ 重建前先把详情补过的东西接回去 —— 否则「加入黑名单」永远不生效(见函数注释)
@@ -7595,6 +7677,11 @@ export default defineComponent({
     },
     // 取「下一个 EH 页」并追加(20 条;EX 拿不到退回 EH)。返回本次追加条数。
     async appendEhPage (src) {
+      // ★切库代次:切库(resetLibraryViewState)会 +1。网页请求可能几百毫秒才回来,
+      //   回来时若已经切到别的库,条目就不许再拼进(已被清空的)onlineItems ——
+      //   否则「切到本地库 → 再切回在线库」会看到上一轮残留的条目。
+      const libSeq = this._libSwitchSeq || 0
+      const stale = () => libSeq !== (this._libSwitchSeq || 0) || !this.onlineActive
       // 来源优先级:「仅收藏」→ 账号收藏页;有搜索词 → 搜索;否则首页
       const source = src || (this.onlineFavOnly ? 'favorites' : (String(this.onlineQuery || '').trim() ? 'search' : 'front'))
       const cursor = this.onlineCursors[this.onlinePagesFetched] || null
@@ -7602,9 +7689,11 @@ export default defineComponent({
       const filter = ehFilterParams(this.ehFilter)
       let host = ehHost(this.setting)
       let parsed = parseGalleryList(await this.fetchExHtml(ehListUrl(this.setting, { source, query: this.onlineQuery, cursor, host, filter })), host)
+      if (stale()) return 0
       if (host === EX_HOST && !parsed.galleries.length) {
         host = EH_HOST
         parsed = parseGalleryList(await this.fetchExHtml(ehListUrl(this.setting, { source, query: this.onlineQuery, cursor, host, filter })), host)
+        if (stale()) return 0
       }
       if (!parsed.galleries.length) {
         this.onlineHasMore = false
@@ -7979,6 +8068,9 @@ export default defineComponent({
     // 紳士漫畫:取列表 → 映射成书 → 交给书架原本的数据流(卡片/分页/排序/详情全是原版)
     // 结构与 loadOnlineList(EH)一一对应,差别只有「翻页用下一页地址而不是 gid 游标」。
     async loadWnacgList (reset = false) {
+      // ★切库代次(同 loadOnlineList):切走之后这次加载的结果一律丢弃
+      const libSeq = this._libSwitchSeq || 0
+      const stale = () => libSeq !== (this._libSwitchSeq || 0) || !this.onlineActive
       this._wnacgShelfNeedLogin = false
       // 我的书架就是站点的收藏夹:没登录(没 Cookie)连请求都不用发
       if (this.wnacgSection === 'shelf' && !String(this.setting.wnacgCookie || '')) {
@@ -7996,13 +8088,16 @@ export default defineComponent({
       if (this.onlineLoading) {
         if (!reset) return
         for (let i = 0; i < 100 && this.onlineLoading; i++) await new Promise(r => setTimeout(r, 100))
+        if (stale()) return
       }
       if (!reset) {
         if (this.onlineItems.length) {
           this.applyOnlineList()
+          if (stale()) { this.onlineReloading = false; return }
           try {
             const before = this.onlineItems.length
             await this.fillWnacgUpTo((Number(this.currentPage) || 1) * (Number(this.setting.pageSize) || 42))
+            if (stale()) { this.onlineReloading = false; return }
             if (this.onlineItems.length > before) this.applyOnlineList()
           } catch (e) { /* 补页失败不影响已显示的内容 */ }
           this.onlineReloading = false
@@ -8025,16 +8120,20 @@ export default defineComponent({
           this._wnacgEmptyStreak = 0
           this.onlineHasMore = true
         }
-        if (!this.onlineItems.length) await this.appendWnacgPage()
+        if (!this.onlineItems.length) {
+          await this.appendWnacgPage()
+          if (stale()) return
+        }
         // 第一屏要铺满:站内一页 20 条,按「每页数量」再补几页
         await this.fillWnacgUpTo((Number(this.currentPage) || 1) * (Number(this.setting.pageSize) || 42))
+        if (stale()) return
         this.applyOnlineList()
         // 一条都没取到:提示里带上具体原因(最常见的是代理不通)。
         // 书架未登录已经提示过了,这里不再重复。
         if (!this.onlineItems.length && !this._wnacgShelfNeedLogin) this.reportWnacgError()
       } catch (e) {
         console.error(e)
-        if (!this.onlineItems.length) this.reportWnacgError()
+        if (!stale() && !this.onlineItems.length) this.reportWnacgError()
       } finally {
         this.onlineLoading = false
         this.onlineReloading = false
@@ -8104,6 +8203,10 @@ export default defineComponent({
     //  · EH 列表每页固定 20 条,所以按需拼几页(一次最多补 8 页,避免「每页 500 条」时连打二十几个请求)
     //  · 翻页时再补一批,保证往后翻总有新内容
     async loadOnlineList (reset = false) {
+      // ★切库代次(见 applyOnlineList 的说明):这一次加载属于发起时那个库;
+      //   期间切走了(切到本地库/另一站在线库)就立刻收手,别再把数据写进新界面。
+      const libSeq = this._libSwitchSeq || 0
+      const stale = () => libSeq !== (this._libSwitchSeq || 0) || !this.onlineActive
       // 历史是纯本地视图:任何「重拉列表」的结果都会被 case 'recentRead' 丢弃
       // → 直接就地重渲染,不打站点(否则关键词/筛选在历史里点了没反应,还会白打请求)
       if (this.sortValue === 'recentRead') {
@@ -8127,11 +8230,13 @@ export default defineComponent({
       if (!reset) {
         if (this.onlineItems.length) {
           this.applyOnlineList()
+          if (stale()) { this.onlineReloading = false; return }
           try {
             // ★ 用「筛选后可见条数」判断够不够(见 fillOnlineUpTo 的说明):
             //   带黑名单时 onlineItems 可能有 40 条却只剩 5 条能显示,按条数算会永远停在第一页。
             const before = this.onlineVisibleCount()
             await this.fillOnlineUpTo((Number(this.currentPage) || 1) * (Number(this.setting.pageSize) || 42))
+            if (stale()) { this.onlineReloading = false; return }
             // 补到了新内容才再 apply 一次,不然新取到的条目在界面上看不到(要等下次滚动)
             if (this.onlineVisibleCount() > before) this.applyOnlineList()
           } catch (e) { /* 补页失败不影响已显示的内容 */ }
@@ -8159,15 +8264,17 @@ export default defineComponent({
         // 滚到底 / 翻到后面时再追加下一页,所以能一直往下看,没有「只能加载 N 条」的上限。
         if (!this.onlineItems.length) {
           await this.appendEhPage(source)
+          if (stale()) return
         }
         // 初始也要把「当前页」填满(每页数量):只拉 EH 一页(20 条)时不足一屏,
         // 用户滚到底就触发补页 —— 看起来又是「无限制加载」。
         await this.fillOnlineUpTo((Number(this.currentPage) || 1) * (Number(this.setting.pageSize) || 42))
+        if (stale()) return
         this.applyOnlineList()
       } catch (e) {
         console.error(e)
         // 已经拉到过内容:保持现状,别把用户正在看的列表用一条错误提示盖掉
-        if (!this.onlineItems.length) {
+        if (!stale() && !this.onlineItems.length) {
           this.printMessage('error', (e && e.message === 'timeout') ? this.$t('m.ehOnlineTimeout') : this.$t('m.ehOnlineFailed'))
         }
       } finally {

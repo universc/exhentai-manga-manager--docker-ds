@@ -146,6 +146,10 @@ export default {
       margin-top: 4px
     .local-mode-btn
       width: 100%
+      // ★ 相邻的两个 el-button 会被 Element Plus 加上 margin-left:12px
+      //   (.el-button + .el-button),叠在 width:100% 上就把这颗按钮整体往右顶出去 12px,
+      //   看起来就是「歪的」。这里按住并使它和「登录」严格对齐。
+      margin-left: 0 !important
       margin-top: 8px
       color: var(--el-text-color-secondary, #888)
     .login-error

@@ -34,6 +34,48 @@ const isJunkNovelName = (name) => NOVEL_JUNK_RE.test(name) || NOVEL_JUNK_TEXT_RE
 // 统一:按扩展名判断这是哪一类"书"(压缩包 / epub / txt 小说)
 const typeOfFile = (filepath) => archiveTypeOf(filepath) || novelTypeOf(filepath)
 
+// ---------- 用户「排除文件」规则的编译 ----------
+// 设置 → 高级 → 排除文件,界面提示写的是**正则**表达式。但实际填进来的经常是通配符
+// (`*.txt`、`*广告*`)—— 通配符直接丢给 RegExp 会抛错,而调用方(compileExclude)的 catch
+// 会把**用户规则整条丢掉**(只剩自动排除),界面上一点提示都没有。
+// 用户反馈「设置里填了排除文件,扫描还是把文件扫进来了」就是这个。
+// 归一化顺序:① 合法正则 → 原样用(向后兼容 `广告|群号`、`\.txt$`、`.*广告.*`);
+//            ② 非法正则但像通配符 → 只把 `*` `?` 当通配符,其余字符按字面转义;
+//            ③ 还不行 → 整串按字面子串。
+const escapeRegExpStr = (s) => String(s == null ? '' : s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+// 明显的「正则语法」标记:出现这些就说明用户确实在写正则(而不是粘路径/写通配符)
+const REGEX_INTENT_RE = /[()[\]{}^$+|]/
+// 字面路径 → 正则:把分隔符统一成 [\\/](用户的规则在桌面 Windows 与 NAS 的 / 路径上都要能命中)
+const literalPathSource = (s) => String(s)
+  .split(/[\\/]+/)
+  .filter(part => part !== '')
+  .map(escapeRegExpStr)
+  .join('[\\\\/]')
+
+const excludeRuleToRegex = (raw) => {
+  const s = String(raw == null ? '' : raw).trim()
+  if (!s) return null
+  const regexIntent = REGEX_INTENT_RE.test(s)
+  // ① 粘了 Windows 路径 / 带反斜杠但没有任何正则语法:按字面路径处理
+  //   (直接当正则会把 `D:\漫画\缓存` 里的 \漫 当成转义,pattern 与真实路径永远对不上)
+  if (!regexIntent && /[\\]/.test(s)) {
+    return { source: literalPathSource(s), mode: 'literal' }
+  }
+  // ② 合法正则 → 原样用(向后兼容 `广告|群号`、`\.txt$`、`.*广告.*`)
+  try {
+    new RegExp(s)
+    return { source: s, mode: 'regex' }
+  } catch (e) { /* 不是合法正则,继续按通配符试 */ }
+  // ③ 通配符:* → .*, ? → .
+  const globSource = s.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.')
+  try {
+    new RegExp(globSource)
+    return { source: globSource, mode: 'glob' }
+  } catch (e) { /* 连通配符都编不出来:按字面 */ }
+  // ④ 字面子串
+  return { source: escapeRegExpStr(s), mode: 'literal' }
+}
+
 // mtime 容差(ms):仅用于消除对"未变化目录"重复 stat 时的浮点噪声。
 // 不能设大:文件系统目录 mtime 是粗粒度/延迟刷新的(如 NTFS 目录元数据批量刷新),
 // 扫描刚结束几毫秒内的变更,目录 mtime 增量可能很小,容差过大会漏判。
@@ -195,8 +237,14 @@ const diffInventory = async (libraryPath, snap, { concurrency = 24, excludeRe = 
     if (!folderCandSet.has(p) && !isExcluded(p)) { folderCandSet.add(p); newBooks.push({ filepath: p, type: 'folder' }) }
   }
   const pushArchiveCand = (p) => {
-    const t = archiveTypeOf(p)
+    // ★ 2026-12 修「小说库(纯 .txt)新增的书增量扫描永远发现不了」:
+    //   以前这里只认 archiveTypeOf()(rar/7z/zip/cbz/epub),而 .txt 小说的类型是 novelTypeOf ——
+    //   它们会进 nextArch 快照,但永远进不了候选,只有全量扫描才认得出来。
+    //   用户反馈「两个库合并显示,其中一个库(小说)新书一直不出现」就是这个。
+    //   现在按 typeOfFile() 判类型;txt 的垃圾名(说明/广告/群号)与全量扫描同口径剔除。
+    const t = typeOfFile(p)
     if (!t || isExcluded(p) || archiveCandSet.has(p)) return
+    if (t === 'novel' && isJunkNovelName(p)) return
     archiveCandSet.add(p)
     newBooks.push({ filepath: p, type: t })
   }
@@ -328,6 +376,8 @@ module.exports = {
   archiveTypeOf,
   novelTypeOf,
   typeOfFile,
+  excludeRuleToRegex,
+  escapeRegExpStr,
   NOVEL_EXTS,
   isJunkNovelName,
   isImageName,
